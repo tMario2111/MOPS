@@ -96,6 +96,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentUser }) => {
         return;
       }
       setIsLoggingOut(false);
+      setShowMenu(false);
       setLogoutError('Could not log out. Please check your connection and try again.');
     }
   }
