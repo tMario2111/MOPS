@@ -219,10 +219,11 @@ func (h *friendsHandler) getFriends(c *gin.Context) {
 		return
 	}
 	type FriendDTO struct {
-		ID        string    `json:"id"`
-		Username  string    `json:"username"`
-		PublicKey string    `json:"public_key"`
-		Since     time.Time `json:"since"`
+		ID               string    `json:"id"`
+		Username         string    `json:"username"`
+		PublicKey        string    `json:"public_key"`
+		SigningPublicKey string    `json:"signing_public_key"`
+		Since            time.Time `json:"since"`
 	}
 	var friends []FriendDTO
 	for _, f := range friendships {
@@ -234,10 +235,11 @@ func (h *friendsHandler) getFriends(c *gin.Context) {
 		}
 
 		friends = append(friends, FriendDTO{
-			ID:        friend.ID.String(),
-			Username:  friend.Username,
-			PublicKey: friend.PublicKey, // Needed for future E2EE session setup!
-			Since:     *f.RespondedAt,
+			ID:               friend.ID.String(),
+			Username:         friend.Username,
+			PublicKey:        friend.PublicKey, // Needed for future E2EE session setup!
+			SigningPublicKey: friend.SigningPublicKey,
+			Since:            *f.RespondedAt,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"friends": friends})

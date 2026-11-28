@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router';
 import { ShieldIcon } from '~/components/auth-layout';
 import { UserSearch } from '~/components/user-search';
 import { ApiError, apiRequest } from '../lib/api';
+import { clearActivePrivateKeys } from '../lib/crypto-session';
 
 export function meta() {
   return [{ title: 'Find people' }, { name: 'description', content: 'Search users by username' }];
@@ -21,6 +22,7 @@ export default function Search() {
         await apiRequest('/api/auth/me', { method: 'GET' });
       } catch (loadError) {
         if (!cancelled && loadError instanceof ApiError && loadError.status === 401) {
+          clearActivePrivateKeys();
           void navigate('/login', { replace: true });
         }
       }

@@ -1,0 +1,578 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+const (
+	maxMessageCiphertext = 128 * 1024
+	maxWrappedChatKey    = 1024
+)
+
+type chatsHandler struct {
+	db *bun.DB
+}
+
+type createDirectChatRequest struct {
+	PeerID      string                 `json:"peer_id"`
+	ChatID      string                 `json:"chat_id"`
+	WrappedKeys []wrappedEpochKeyInput `json:"wrapped_keys"`
+}
+
+type wrappedEpochKeyInput struct {
+	UserID     string `json:"user_id"`
+	WrappedKey string `json:"wrapped_key"`
+}
+
+type encryptedMessageInput struct {
+	ID              string `json:"id"`
+	Epoch           int    `json:"epoch"`
+	Type            string `json:"type"`
+	Ciphertext      string `json:"ciphertext"`
+	Nonce           string `json:"nonce"`
+	Signature       string `json:"signature"`
+	ClientTimestamp string `json:"client_timestamp"`
+}
+
+type chatListRow struct {
+	ID                   uuid.UUID  `bun:"chat_id"`
+	PeerID               uuid.UUID  `bun:"peer_id"`
+	PeerUsername         string     `bun:"peer_username"`
+	PeerPublicKey        string     `bun:"peer_public_key"`
+	PeerSigningPublicKey string     `bun:"peer_signing_public_key"`
+	CurrentEpoch         int        `bun:"current_epoch"`
+	LatestMessageID      *uuid.UUID `bun:"latest_message_id"`
+	LatestEpoch          *int       `bun:"latest_epoch"`
+	LatestSenderID       *uuid.UUID `bun:"latest_sender_id"`
+	LatestType           *string    `bun:"latest_type"`
+	LatestCiphertext     *string    `bun:"latest_ciphertext"`
+	LatestNonce          *string    `bun:"latest_nonce"`
+	LatestSignature      *string    `bun:"latest_signature"`
+	LatestClientTime     *time.Time `bun:"latest_client_timestamp"`
+	LatestServerSequence *int64     `bun:"latest_server_seq"`
+}
+
+type chatMessageResponse struct {
+	ID              string    `json:"id"`
+	Epoch           int       `json:"epoch"`
+	SenderID        string    `json:"sender_id"`
+	Type            string    `json:"type"`
+	Ciphertext      string    `json:"ciphertext"`
+	Nonce           string    `json:"nonce"`
+	Signature       string    `json:"signature"`
+	ClientTimestamp time.Time `json:"client_timestamp"`
+	ServerSeq       int64     `json:"server_seq"`
+}
+
+func newChatsHandler(db *bun.DB) *chatsHandler {
+	return &chatsHandler{db: db}
+}
+
+// GET /api/chats
+func (h *chatsHandler) list(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	var rows []chatListRow
+	err := h.db.NewRaw(`
+		SELECT c.id AS chat_id, other_user.id AS peer_id,
+			other_user.username AS peer_username, other_user.public_key AS peer_public_key,
+			other_user.signing_public_key AS peer_signing_public_key, c.current_epoch,
+			latest.id AS latest_message_id, latest.epoch AS latest_epoch,
+			latest.sender_id AS latest_sender_id, latest.type AS latest_type,
+			latest.ciphertext AS latest_ciphertext, latest.nonce AS latest_nonce,
+			latest.signature AS latest_signature,
+			latest.client_timestamp AS latest_client_timestamp,
+			latest.server_seq AS latest_server_seq
+		FROM chats AS c
+		JOIN chat_members AS mine
+			ON mine.chat_id = c.id AND mine.user_id = ? AND mine.left_at IS NULL
+		JOIN chat_members AS other
+			ON other.chat_id = c.id AND other.user_id <> mine.user_id AND other.left_at IS NULL
+		JOIN users AS other_user ON other_user.id = other.user_id
+		LEFT JOIN LATERAL (
+			SELECT id, epoch, sender_id, type, ciphertext, nonce, signature,
+				client_timestamp, server_seq, created_at
+			FROM messages
+			WHERE chat_id = c.id
+			ORDER BY server_seq DESC
+			LIMIT 1
+		) AS latest ON TRUE
+		WHERE c.type = 'direct'
+		ORDER BY latest.created_at DESC NULLS LAST, c.created_at DESC
+	`, userID).Scan(c.Request.Context(), &rows)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch conversations")
+		return
+	}
+
+	conversations := make([]gin.H, 0, len(rows))
+	for _, row := range rows {
+		item := gin.H{
+			"id":                      row.ID.String(),
+			"peer_id":                 row.PeerID.String(),
+			"peer_username":           row.PeerUsername,
+			"peer_public_key":         row.PeerPublicKey,
+			"peer_signing_public_key": row.PeerSigningPublicKey,
+			"current_epoch":           row.CurrentEpoch,
+		}
+		if row.LatestMessageID != nil {
+			item["latest_message"] = chatMessageResponse{
+				ID:              row.LatestMessageID.String(),
+				Epoch:           *row.LatestEpoch,
+				SenderID:        row.LatestSenderID.String(),
+				Type:            *row.LatestType,
+				Ciphertext:      *row.LatestCiphertext,
+				Nonce:           *row.LatestNonce,
+				Signature:       *row.LatestSignature,
+				ClientTimestamp: *row.LatestClientTime,
+				ServerSeq:       *row.LatestServerSequence,
+			}
+		} else {
+			item["latest_message"] = nil
+		}
+		conversations = append(conversations, item)
+	}
+	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
+}
+
+// POST /api/chats/direct
+func (h *chatsHandler) openDirect(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	var input createDirectChatRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	peerID, err := uuid.Parse(input.PeerID)
+	if err != nil || peerID == userID {
+		respondError(c, http.StatusBadRequest, "invalid friend")
+		return
+	}
+
+	ctx := c.Request.Context()
+	userA, userB := sortUUIDs(userID, peerID)
+	pairKey := userA.String() + ":" + userB.String()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not create conversation")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var friendship Friendship
+	err = tx.NewSelect().Model(&friendship).
+		Where("user_a_id = ? AND user_b_id = ? AND status = ?", userA, userB, "accepted").
+		For("UPDATE").
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusForbidden, "you can only message an accepted friend")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+	blockCount, err := tx.NewSelect().Model((*Block)(nil)).
+		Where("(blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)",
+			userID, peerID, peerID, userID).
+		Count(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+	if blockCount > 0 {
+		respondError(c, http.StatusForbidden, "you can only message an accepted friend")
+		return
+	}
+
+	var existing Chat
+	err = tx.NewSelect().Model(&existing).Where("dm_pair_key = ?", pairKey).Scan(ctx)
+	if err == nil {
+		if err := tx.Commit(); err != nil {
+			respondError(c, http.StatusInternalServerError, "could not open conversation")
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"id": existing.ID.String(), "created": false})
+		return
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusInternalServerError, "could not find conversation")
+		return
+	}
+
+	chatID, err := uuid.Parse(input.ChatID)
+	if err != nil || chatID == uuid.Nil {
+		respondError(c, http.StatusBadRequest, "invalid chat id")
+		return
+	}
+	wrappedKeys, err := validateWrappedEpochKeys(input.WrappedKeys, userID, peerID)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	now := time.Now().UTC()
+	creatorID := userID
+	chat := &Chat{
+		ID:           chatID,
+		Type:         "direct",
+		CreatedBy:    &creatorID,
+		CurrentEpoch: 1,
+		DMPairKey:    pairKey,
+		CreatedAt:    now,
+	}
+
+	if _, err := tx.NewInsert().Model(chat).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not create conversation")
+		return
+	}
+	members := []*ChatMember{
+		{ChatID: chatID, UserID: userID, Role: "member", JoinedAt: now},
+		{ChatID: chatID, UserID: peerID, Role: "member", JoinedAt: now},
+	}
+	if _, err := tx.NewInsert().Model(&members).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not create conversation members")
+		return
+	}
+	keys := make([]*ChatEpochKey, 0, 2)
+	for id, wrappedKey := range wrappedKeys {
+		keys = append(keys, &ChatEpochKey{
+			ChatID: chatID, Epoch: 1, UserID: id, WrappedKey: wrappedKey, WrapNonce: "", CreatedAt: now,
+		})
+	}
+	if _, err := tx.NewInsert().Model(&keys).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not store encrypted conversation keys")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not create conversation")
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"id": chatID.String(), "created": true})
+}
+
+// GET /api/chats/:id/key
+func (h *chatsHandler) getEpochKey(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+
+	var member ChatMember
+	err := h.db.NewSelect().Model(&member).
+		Where("chat_id = ? AND user_id = ? AND left_at IS NULL", chatID, userID).
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify conversation membership")
+		return
+	}
+
+	var chat Chat
+	if err := h.db.NewSelect().Model(&chat).Where("id = ?", chatID).Scan(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch conversation")
+		return
+	}
+	epoch := chat.CurrentEpoch
+	if rawEpoch := c.Query("epoch"); rawEpoch != "" {
+		requestedEpoch, err := strconv.Atoi(rawEpoch)
+		if err != nil || requestedEpoch < 1 || requestedEpoch > chat.CurrentEpoch {
+			respondError(c, http.StatusBadRequest, "invalid conversation epoch")
+			return
+		}
+		epoch = requestedEpoch
+	}
+	var key ChatEpochKey
+	err = h.db.NewSelect().Model(&key).
+		Where("chat_id = ? AND epoch = ? AND user_id = ?", chatID, epoch, userID).
+		Scan(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch conversation key")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"epoch":       key.Epoch,
+		"wrapped_key": key.WrappedKey,
+		"wrap_nonce":  key.WrapNonce,
+	})
+}
+
+// GET /api/chats/:id/messages
+func (h *chatsHandler) listMessages(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if !h.requireMember(c, ctx, userID, chatID) {
+		return
+	}
+
+	limit := 50
+	if rawLimit := c.Query("limit"); rawLimit != "" {
+		value, err := strconv.Atoi(rawLimit)
+		if err != nil || value < 1 || value > 100 {
+			respondError(c, http.StatusBadRequest, "invalid message limit")
+			return
+		}
+		limit = value
+	}
+	query := h.db.NewSelect().Model((*Message)(nil)).
+		Where("chat_id = ?", chatID).
+		Order("server_seq DESC").
+		Limit(int64(limit))
+	if before := c.Query("before"); before != "" {
+		sequence, err := strconv.ParseInt(before, 10, 64)
+		if err != nil || sequence < 1 {
+			respondError(c, http.StatusBadRequest, "invalid message cursor")
+			return
+		}
+		query = query.Where("server_seq < ?", sequence)
+	}
+
+	var messages []Message
+	if err := query.Scan(ctx, &messages); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch messages")
+		return
+	}
+	results := make([]chatMessageResponse, 0, len(messages))
+	for index := len(messages) - 1; index >= 0; index-- {
+		results = append(results, messageResponse(messages[index]))
+	}
+	c.JSON(http.StatusOK, gin.H{"messages": results})
+}
+
+// POST /api/chats/:id/messages
+func (h *chatsHandler) sendMessage(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	var input encryptedMessageInput
+	if err := decodeEncryptedMessageRequest(c, &input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	messageID, err := uuid.Parse(input.ID)
+	if err != nil || messageID == uuid.Nil {
+		respondError(c, http.StatusBadRequest, "invalid message id")
+		return
+	}
+	clientTimestamp, err := time.Parse(time.RFC3339Nano, input.ClientTimestamp)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid client timestamp")
+		return
+	}
+	if err := validateEncryptedMessage(input); err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	var peerID uuid.UUID
+	err = h.db.NewSelect().Model((*ChatMember)(nil)).
+		Column("user_id").
+		Where("chat_id = ? AND user_id <> ? AND left_at IS NULL", chatID, userID).
+		Scan(ctx, &peerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify conversation")
+		return
+	}
+	if !h.requireMember(c, ctx, userID, chatID) {
+		return
+	}
+	if err := h.ensureCanMessage(ctx, userID, peerID); err != nil {
+		if errors.Is(err, errChatInteractionDenied) {
+			respondError(c, http.StatusForbidden, "you can no longer message this friend")
+			return
+		}
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not send message")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var chat Chat
+	if err := tx.NewSelect().Model(&chat).Where("id = ?", chatID).For("UPDATE").Scan(ctx); err != nil {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
+	if input.Epoch != chat.CurrentEpoch {
+		respondError(c, http.StatusConflict, "conversation key has changed; reload and try again")
+		return
+	}
+	var lastSequence int64
+	if err := tx.NewSelect().Model((*Message)(nil)).
+		ColumnExpr("COALESCE(MAX(server_seq), 0)").
+		Where("chat_id = ?", chatID).
+		Scan(ctx, &lastSequence); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not order message")
+		return
+	}
+	message := &Message{
+		ID:              messageID,
+		ChatID:          chatID,
+		Epoch:           input.Epoch,
+		SenderID:        userID,
+		Type:            input.Type,
+		Ciphertext:      input.Ciphertext,
+		Nonce:           input.Nonce,
+		Signature:       input.Signature,
+		ClientTimestamp: clientTimestamp.UTC(),
+		ServerSeq:       lastSequence + 1,
+		CreatedAt:       time.Now().UTC(),
+	}
+	if _, err := tx.NewInsert().Model(message).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not store encrypted message")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not send message")
+		return
+	}
+	c.JSON(http.StatusCreated, messageResponse(*message))
+}
+
+func decodeEncryptedMessageRequest(c *gin.Context, input *encryptedMessageInput) error {
+	decoder := json.NewDecoder(io.LimitReader(c.Request.Body, 256*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(input); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return errors.New("request body has trailing data")
+	}
+	return nil
+}
+
+func (h *chatsHandler) ensureCanMessage(ctx context.Context, userID, peerID uuid.UUID) error {
+	userA, userB := sortUUIDs(userID, peerID)
+	friendCount, err := h.db.NewSelect().Model((*Friendship)(nil)).
+		Where("user_a_id = ? AND user_b_id = ? AND status = ?", userA, userB, "accepted").
+		Count(ctx)
+	if err != nil {
+		return err
+	}
+	blockCount, err := h.db.NewSelect().Model((*Block)(nil)).
+		Where("(blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)",
+			userID, peerID, peerID, userID).
+		Count(ctx)
+	if err != nil {
+		return err
+	}
+	if friendCount == 0 || blockCount > 0 {
+		return errChatInteractionDenied
+	}
+	return nil
+}
+
+var errChatInteractionDenied = errors.New("chat interaction is not allowed")
+
+func validateWrappedEpochKeys(inputs []wrappedEpochKeyInput, userID, peerID uuid.UUID) (map[uuid.UUID]string, error) {
+	if len(inputs) != 2 {
+		return nil, errors.New("wrapped keys for both conversation members are required")
+	}
+	result := make(map[uuid.UUID]string, 2)
+	for _, input := range inputs {
+		id, err := uuid.Parse(input.UserID)
+		if err != nil || (id != userID && id != peerID) {
+			return nil, errors.New("wrapped key has an invalid member")
+		}
+		if _, exists := result[id]; exists {
+			return nil, errors.New("duplicate wrapped key member")
+		}
+		key, err := decodeMessage(input.WrappedKey, maxWrappedChatKey)
+		if err != nil || len(key) != 80 {
+			return nil, errors.New("wrapped chat key is invalid")
+		}
+		result[id] = input.WrappedKey
+	}
+	if len(result) != 2 {
+		return nil, errors.New("wrapped keys for both conversation members are required")
+	}
+	return result, nil
+}
+
+func validateEncryptedMessage(input encryptedMessageInput) error {
+	if input.Epoch < 1 || input.Type != "text" {
+		return errors.New("unsupported message type or epoch")
+	}
+	ciphertext, err := decodeMessage(input.Ciphertext, maxMessageCiphertext)
+	if err != nil || len(ciphertext) < 16 {
+		return errors.New("invalid encrypted message")
+	}
+	nonce, err := decodeMessage(input.Nonce, 64)
+	if err != nil || len(nonce) != 24 {
+		return errors.New("invalid message nonce")
+	}
+	signature, err := decodeMessage(input.Signature, 128)
+	if err != nil || len(signature) != 64 {
+		return errors.New("invalid message signature")
+	}
+	return nil
+}
+
+func (h *chatsHandler) requireMember(c *gin.Context, ctx context.Context, userID, chatID uuid.UUID) bool {
+	count, err := h.db.NewSelect().Model((*ChatMember)(nil)).
+		Where("chat_id = ? AND user_id = ? AND left_at IS NULL", chatID, userID).
+		Count(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify conversation membership")
+		return false
+	}
+	if count == 0 {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return false
+	}
+	return true
+}
+
+func parseChatID(c *gin.Context) (uuid.UUID, bool) {
+	chatID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid conversation id")
+		return uuid.Nil, false
+	}
+	return chatID, true
+}
+
+func messageResponse(message Message) chatMessageResponse {
+	return chatMessageResponse{
+		ID:              message.ID.String(),
+		Epoch:           message.Epoch,
+		SenderID:        message.SenderID.String(),
+		Type:            message.Type,
+		Ciphertext:      message.Ciphertext,
+		Nonce:           message.Nonce,
+		Signature:       message.Signature,
+		ClientTimestamp: message.ClientTimestamp,
+		ServerSeq:       message.ServerSeq,
+	}
+}

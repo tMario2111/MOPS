@@ -59,6 +59,35 @@
   --shadow-card: var(--card-shadow);
 }
 
+.chat-screen {
+  --canvas: #111922;
+  --card: #16212c;
+  --line: #23303c;
+  --field: #1b2632;
+  --fg: #e2e8ee;
+  --muted: #8191a2;
+  --accent: #72cebb;
+  --accent-hover: #70cbb7;
+  --on-accent: #102e2b;
+  --accent-soft: #1a3737;
+  --danger: #f87171;
+  --danger-soft: #321d22;
+  --card-shadow: 0 12px 40px rgb(0 0 0 / 0.18);
+  color-scheme: dark;
+}
+
+.chat-screen .chat-sidebar {
+  background-color: #0e161f;
+}
+
+.chat-list-panel {
+  background-color: #131c26;
+}
+
+.chat-conversation-panel {
+  background-color: #16212c;
+}
+
 html,
 body {
   background-color: var(--canvas);

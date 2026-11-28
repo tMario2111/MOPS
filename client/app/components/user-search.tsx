@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 
 import { ApiError, apiRequest } from '../lib/api';
+import { clearActivePrivateKeys } from '../lib/crypto-session';
 
 export interface UserSearchResult {
   id: string;
@@ -89,6 +90,7 @@ export function UserSearch({
             return;
           }
           if (searchError instanceof ApiError && searchError.status === 401) {
+            clearActivePrivateKeys();
             void navigate('/login', { replace: true });
             return;
           }
