@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import sodium from 'libsodium-wrappers-sumo';
-import { decryptTextMessage, encryptTextMessage, unwrapChatKey, wrapChatKey } from './message-crypto';
+import {
+  decryptTextMessage,
+  encryptTextMessage,
+  unwrapChatKey,
+  wrapChatKey,
+} from './message-crypto';
 
 const BASE64_VARIANT = 7;
 
@@ -9,7 +14,10 @@ describe('message crypto', () => {
     await sodium.ready;
     const identity = sodium.crypto_box_keypair();
     const chatKey = sodium.randombytes_buf(32);
-    const wrapped = await wrapChatKey(chatKey, sodium.to_base64(identity.publicKey, BASE64_VARIANT));
+    const wrapped = await wrapChatKey(
+      chatKey,
+      sodium.to_base64(identity.publicKey, BASE64_VARIANT)
+    );
     const unwrapped = await unwrapChatKey(
       wrapped,
       sodium.to_base64(identity.publicKey, BASE64_VARIANT),

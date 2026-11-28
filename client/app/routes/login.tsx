@@ -194,7 +194,10 @@ export default function Login() {
         await apiRequest('/api/auth/logout');
       } catch (logoutError) {
         if (!(logoutError instanceof ApiError && logoutError.status === 401)) {
-          console.error('Could not close the session after account-key unlock failed.', logoutError);
+          console.error(
+            'Could not close the session after account-key unlock failed.',
+            logoutError
+          );
           throw new Error(
             'Could not unlock your private keys or close the sign-in session. Please try again.',
             { cause: keyError }

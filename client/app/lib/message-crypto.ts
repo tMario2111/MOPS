@@ -107,7 +107,12 @@ async function deriveMessageKey(
   }
 }
 
-function associatedData(chatId: string, epoch: number, messageId: string, senderId: string): Uint8Array {
+function associatedData(
+  chatId: string,
+  epoch: number,
+  messageId: string,
+  senderId: string
+): Uint8Array {
   return new TextEncoder().encode(JSON.stringify([chatId, epoch, messageId, senderId]));
 }
 
@@ -164,7 +169,9 @@ export async function encryptTextMessage(
       key
     );
     message.ciphertext = encode(encrypted);
-    message.signature = encode(sodium.crypto_sign_detached(signatureData(message, chatId), signingPrivateKey));
+    message.signature = encode(
+      sodium.crypto_sign_detached(signatureData(message, chatId), signingPrivateKey)
+    );
     return message;
   } finally {
     sodium.memzero(key);
@@ -185,7 +192,10 @@ export async function decryptTextMessage(
 
   const signature = decode(message.signature, 'Message signature');
   const publicKey = decode(signingPublicKey, 'Signing public key');
-  if (signature.length !== SIGNATURE_BYTES || publicKey.length !== sodium.crypto_sign_PUBLICKEYBYTES) {
+  if (
+    signature.length !== SIGNATURE_BYTES ||
+    publicKey.length !== sodium.crypto_sign_PUBLICKEYBYTES
+  ) {
     throw new MessageCryptoError('Message signature is invalid.');
   }
   if (!sodium.crypto_sign_verify_detached(signature, signatureData(message, chatId), publicKey)) {

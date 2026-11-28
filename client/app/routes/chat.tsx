@@ -606,7 +606,10 @@ export default function Chat() {
               </div>
             </header>
             {visibleError && (
-              <p className="mx-4 mt-4 rounded-lg bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
+              <p
+                className="mx-4 mt-4 rounded-lg bg-danger/10 px-3 py-2 text-xs text-danger"
+                role="alert"
+              >
                 {visibleError}
               </p>
             )}
@@ -625,7 +628,9 @@ export default function Chat() {
                     <li key={conversation.id}>
                       <button
                         type="button"
-                        aria-pressed={(selectedConversationID ?? urlConversationID) === conversation.id}
+                        aria-pressed={
+                          (selectedConversationID ?? urlConversationID) === conversation.id
+                        }
                         onClick={() => {
                           setError(null);
                           setSearchParams({}, { replace: true });
@@ -651,9 +656,7 @@ export default function Chat() {
                         </span>
                         {conversation.latest_message && (
                           <time className="self-start pt-0.5 text-[9px] text-muted">
-                            {formatConversationTime(
-                              conversation.latest_message.client_timestamp
-                            )}
+                            {formatConversationTime(conversation.latest_message.client_timestamp)}
                           </time>
                         )}
                       </button>
@@ -731,7 +734,8 @@ export default function Chat() {
                       </div>
                       <h3 className="text-lg font-medium">Your conversations stay yours.</h3>
                       <p className="mt-2 max-w-sm text-sm leading-6 text-muted">
-                        Send a message to start a private conversation with {selectedConversation.peer_username}.
+                        Send a message to start a private conversation with{' '}
+                        {selectedConversation.peer_username}.
                       </p>
                     </div>
                   ) : (
@@ -755,70 +759,75 @@ export default function Chat() {
                           {selectedConversation.peer_username} can read them.
                         </span>
                       </div>
-                      <ol className="mx-auto max-w-3xl space-y-2" aria-label="Conversation messages">
+                      <ol
+                        className="mx-auto max-w-3xl space-y-2"
+                        aria-label="Conversation messages"
+                      >
                         {messages.map((message, index) => {
-                        const isOutgoing = message.sender_id === user?.id;
-                        const previous = messages[index - 1];
-                        const startsNewDay =
-                          previous !== undefined &&
-                          getLocalDateKey(previous.client_timestamp) !==
-                            getLocalDateKey(message.client_timestamp);
-                        const startsNewGroup =
-                          previous === undefined ||
-                          startsNewDay ||
-                          previous.sender_id !== message.sender_id;
-                        const showAvatar = !isOutgoing && startsNewGroup;
-                        return (
-                          <li
-                            className={`${startsNewDay ? 'pt-4' : ''}`}
-                            key={message.id}
-                          >
-                            {startsNewDay && (
-                              <div className="mb-5 flex items-center gap-3" aria-label={formatMessageDate(message.client_timestamp)}>
-                                <span className="h-px flex-1 bg-line" />
-                                <span className="text-[10px] text-muted">
-                                  {formatMessageDate(message.client_timestamp)}
-                                </span>
-                                <span className="h-px flex-1 bg-line" />
-                              </div>
-                            )}
-                            <div className={`flex items-end gap-2.5 ${isOutgoing ? 'justify-end' : ''}`}>
-                              {!isOutgoing && (
-                                <span
-                                  className={`flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent ${
-                                    showAvatar ? '' : 'invisible'
-                                  }`}
-                                  aria-hidden="true"
+                          const isOutgoing = message.sender_id === user?.id;
+                          const previous = messages[index - 1];
+                          const startsNewDay =
+                            previous !== undefined &&
+                            getLocalDateKey(previous.client_timestamp) !==
+                              getLocalDateKey(message.client_timestamp);
+                          const startsNewGroup =
+                            previous === undefined ||
+                            startsNewDay ||
+                            previous.sender_id !== message.sender_id;
+                          const showAvatar = !isOutgoing && startsNewGroup;
+                          return (
+                            <li className={`${startsNewDay ? 'pt-4' : ''}`} key={message.id}>
+                              {startsNewDay && (
+                                <div
+                                  className="mb-5 flex items-center gap-3"
+                                  aria-label={formatMessageDate(message.client_timestamp)}
                                 >
-                                  {selectedConversation.peer_username.slice(0, 1).toUpperCase()}
-                                </span>
+                                  <span className="h-px flex-1 bg-line" />
+                                  <span className="text-[10px] text-muted">
+                                    {formatMessageDate(message.client_timestamp)}
+                                  </span>
+                                  <span className="h-px flex-1 bg-line" />
+                                </div>
                               )}
                               <div
-                                className={`max-w-[85%] sm:max-w-[70%] ${
-                                  isOutgoing ? 'text-right' : ''
-                                }`}
+                                className={`flex items-end gap-2.5 ${isOutgoing ? 'justify-end' : ''}`}
                               >
-                              <p
-                                className={`rounded-2xl px-4 py-2.5 text-left text-sm leading-6 ${
-                                  isOutgoing
-                                    ? `bg-[#214e49] text-[#e0f3ed] ${
-                                        startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
-                                      }`
-                                    : `bg-[#1d2a36] text-fg ${
-                                        startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
-                                      }`
-                                }`}
-                              >
-                                {message.text}
-                              </p>
-                              <time className="mt-1 block px-1 text-[9px] text-muted">
-                                {formatMessageTime(message.client_timestamp)}
-                              </time>
+                                {!isOutgoing && (
+                                  <span
+                                    className={`flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent ${
+                                      showAvatar ? '' : 'invisible'
+                                    }`}
+                                    aria-hidden="true"
+                                  >
+                                    {selectedConversation.peer_username.slice(0, 1).toUpperCase()}
+                                  </span>
+                                )}
+                                <div
+                                  className={`max-w-[85%] sm:max-w-[70%] ${
+                                    isOutgoing ? 'text-right' : ''
+                                  }`}
+                                >
+                                  <p
+                                    className={`rounded-2xl px-4 py-2.5 text-left text-sm leading-6 ${
+                                      isOutgoing
+                                        ? `bg-[#214e49] text-[#e0f3ed] ${
+                                            startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
+                                          }`
+                                        : `bg-[#1d2a36] text-fg ${
+                                            startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
+                                          }`
+                                    }`}
+                                  >
+                                    {message.text}
+                                  </p>
+                                  <time className="mt-1 block px-1 text-[9px] text-muted">
+                                    {formatMessageTime(message.client_timestamp)}
+                                  </time>
+                                </div>
                               </div>
-                            </div>
-                          </li>
-                        );
-                      })}
+                            </li>
+                          );
+                        })}
                       </ol>
                     </>
                   )}
