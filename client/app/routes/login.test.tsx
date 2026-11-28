@@ -253,9 +253,78 @@ describe('Login TOTP flow', () => {
     mocks.apiRequest
       .mockResolvedValueOnce({ login_id: 'login-id', opaque_response: 'opaque-response' })
       .mockResolvedValueOnce({ user_id: 'user-id' });
-    await submitCredentials();
+    const root = await submitCredentials();
     expect(mocks.navigate).toHaveBeenCalledWith('/friends');
     expect(mocks.clearOpaqueSecrets).toHaveBeenCalledWith({ finish: 'opaque-finish' });
+    expect(mocks.decryptAccountKeys).toHaveBeenCalledWith(
+      'correct horse battery staple',
+      expect.objectContaining({
+        publicX25519Key: 'public-key',
+        publicEd25519Key: 'signing-public-key',
+      })
+    );
+    expect(mocks.setActivePrivateKeys).toHaveBeenCalled();
+    expect(root.textContent).not.toContain('Could not unlock your private keys.');
+  });
+
+  it.each([
+    [
+      'an expired session',
+      new ApiError('expired', 401),
+      'Could not unlock your private keys. Please sign in again.',
+    ],
+    [
+      'a logout error',
+      new ApiError('service unavailable', 503),
+      'Could not unlock your private keys or close the sign-in session. Please try again.',
+    ],
+  ])(
+    'clears private keys when account-key retrieval fails with %s',
+    async (_name, logoutError, message) => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mocks.apiRequest
+        .mockResolvedValueOnce({ login_id: 'login-id', opaque_response: 'opaque-response' })
+        .mockResolvedValueOnce({ user_id: 'user-id' })
+        .mockRejectedValueOnce(new Error('keys unavailable'))
+        .mockRejectedValueOnce(logoutError);
+
+      const root = await submitCredentials();
+
+      expect(root.textContent).toContain(message);
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/auth/logout');
+      expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+      if (logoutError instanceof ApiError && logoutError.status === 503) {
+        expect(consoleError).toHaveBeenCalledWith(
+          'Could not close the session after account-key unlock failed.',
+          logoutError
+        );
+      } else {
+        expect(consoleError).not.toHaveBeenCalled();
+      }
+      consoleError.mockRestore();
+    }
+  );
+
+  it('clears the accepted two-factor challenge when account keys cannot be unlocked', async () => {
+    const root = await enterTOTPChallenge();
+    const inputs = root.querySelectorAll<HTMLInputElement>(
+      '[aria-label^="Authenticator code character"]'
+    );
+    inputs.forEach((input, index) => setInputValue(input, String(index + 1)));
+    const form = root.querySelector('form');
+    if (!form) throw new Error('Missing TOTP form');
+    mocks.apiRequest
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('keys unavailable'))
+      .mockResolvedValueOnce(undefined);
+
+    await submit(form);
+
+    expect(root.textContent).toContain('Could not unlock your private keys. Please sign in again.');
+    expect(root.querySelector('h1')?.textContent).toBe('Welcome back');
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+    expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
   it('rejects a malformed login start response', async () => {
