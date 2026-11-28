@@ -74,11 +74,19 @@ func main() {
 	protected.POST("/auth/totp/setup", auth.totpSetup)
 	protected.POST("/auth/totp/enable", auth.totpEnable)
 	protected.POST("/auth/totp/disable", auth.totpDisable)
+	protected.GET("/auth/keys", auth.accountKeys)
 
 	protected.POST("/friends/request", friendsHandler.sendRequest)
 	protected.GET("/friends/requests", friendsHandler.listRequests)
 	protected.PUT("/friends/requests/:id", friendsHandler.respondRequest)
 	protected.GET("/friends", friendsHandler.getFriends)
+
+	chatsHandler := newChatsHandler(db)
+	protected.GET("/chats", chatsHandler.list)
+	protected.POST("/chats/direct", chatsHandler.openDirect)
+	protected.GET("/chats/:id/key", chatsHandler.getEpochKey)
+	protected.GET("/chats/:id/messages", chatsHandler.listMessages)
+	protected.POST("/chats/:id/messages", chatsHandler.sendMessage)
 
 	addr := os.Getenv("HTTP_ADDR")
 	if addr == "" {
@@ -102,7 +110,7 @@ func corsMiddleware() gin.HandlerFunc {
 		c.Header("Access-Control-Allow-Origin", allowedOrigin)
 		c.Header("Vary", "Origin")
 		c.Header("Access-Control-Allow-Headers", "Content-Type")
-		c.Header("Access-Control-Allow-Methods", "POST, PUT, OPTIONS")
+		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		c.Header("Access-Control-Allow-Credentials", "true")
 		if c.Request.Method == "OPTIONS" {
 			c.AbortWithStatus(204)

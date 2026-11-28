@@ -506,6 +506,24 @@ func (h *authHandler) currentUser(c *gin.Context) {
 	})
 }
 
+func (h *authHandler) accountKeys(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	var user User
+	if err := h.db.NewSelect().Model(&user).Where("id = ?", userID).Scan(c.Request.Context()); err != nil {
+		respondError(c, http.StatusNotFound, "user keys not found")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"public_key":                  user.PublicKey,
+		"signing_public_key":          user.SigningPublicKey,
+		"wrapped_x25519_private_key":  user.WrappedX25519PrivateKey,
+		"wrapped_ed25519_private_key": user.WrappedEd25519PrivateKey,
+		"key_wrap_nonce":              user.KeyWrapNonce,
+		"key_wrap_salt":               user.KeyWrapSalt,
+		"key_wrap_params":             user.KeyWrapParams,
+	})
+}
+
 func validateRegistrationIdentity(username, email string) error {
 	if err := validateUsername(username); err != nil {
 		return err

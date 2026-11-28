@@ -15,10 +15,13 @@ import { ApiError, apiRequest, getFormValue } from '../lib/api';
 import { emptyCodeInput } from '../lib/code-input';
 import {
   OpaqueProtocolError,
+  decryptAccountKeys,
+  type KeyWrapParams,
   clearOpaqueSecrets,
   finishOpaqueLogin,
   startOpaqueLogin,
 } from '../lib/crypto';
+import { clearActivePrivateKeys, setActivePrivateKeys } from '../lib/crypto-session';
 
 export function meta() {
   return [{ title: 'Log in' }, { name: 'description', content: 'Log in to Chat App' }];
@@ -35,6 +38,16 @@ interface LoginFinishResult {
   challenge_id?: string;
 }
 
+interface AccountKeysResponse {
+  public_key: string;
+  signing_public_key: string;
+  wrapped_x25519_private_key: string;
+  wrapped_ed25519_private_key: string;
+  key_wrap_nonce: string;
+  key_wrap_salt: string;
+  key_wrap_params: KeyWrapParams;
+}
+
 const INVALID_CREDENTIALS = 'Invalid username or password.';
 const USERNAME_PATTERN = /^(?=.{4,64}$)(?!_)(?!.*_$)(?!.*__)[a-z0-9_]+$/;
 const TOTP_CODE_LENGTH = 6;
@@ -48,6 +61,7 @@ export default function Login() {
   const [totpCharacters, setTotpCharacters] = useState(() => emptyCodeInput(TOTP_CODE_LENGTH));
   const [recoveryCode, setRecoveryCode] = useState('');
   const [usingRecoveryCode, setUsingRecoveryCode] = useState(false);
+  const [pendingPassword, setPendingPassword] = useState('');
   const registeredUsername = getRegisteredUsername(location.state);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -87,6 +101,7 @@ export default function Login() {
             throw new Error('The server returned an invalid two-factor challenge.');
           }
           setTotpChallengeID(finish.challenge_id);
+          setPendingPassword(password);
           setTotpCharacters(emptyCodeInput(TOTP_CODE_LENGTH));
           setRecoveryCode('');
           setUsingRecoveryCode(false);
@@ -97,6 +112,7 @@ export default function Login() {
         clearOpaqueSecrets(opaqueResult);
       }
 
+      await unlockAccountKeys(password);
       void navigate('/friends');
     } catch (loginError) {
       setError(toLoginMessage(loginError));
@@ -118,14 +134,26 @@ export default function Login() {
     }
 
     setIsSubmitting(true);
+    let secondFactorAccepted = false;
     try {
       await apiRequest('/api/auth/login/totp', {
         body: { challenge_id: totpChallengeID, code },
       });
+      secondFactorAccepted = true;
+      if (pendingPassword === '') {
+        throw new Error('Your sign-in expired. Please sign in again.');
+      }
+      await unlockAccountKeys(pendingPassword);
+      setPendingPassword('');
       void navigate('/friends');
     } catch (loginError) {
+      if (secondFactorAccepted) {
+        setPendingPassword('');
+        setTotpChallengeID(null);
+      }
       if (loginError instanceof ApiError && loginError.status === 410) {
         setTotpChallengeID(null);
+        setPendingPassword('');
         setTotpCharacters(emptyCodeInput(TOTP_CODE_LENGTH));
         setRecoveryCode('');
         setError('This sign-in attempt has expired. Please sign in again.');
@@ -135,6 +163,7 @@ export default function Login() {
         setError('That code was not accepted. Check it and try again.');
       } else if (loginError instanceof ApiError && loginError.status === 429) {
         setTotpChallengeID(null);
+        setPendingPassword('');
         setTotpCharacters(emptyCodeInput(TOTP_CODE_LENGTH));
         setRecoveryCode('');
         setError('Too many incorrect codes. For your security, sign in again in 15 minutes.');
@@ -143,6 +172,41 @@ export default function Login() {
       }
     } finally {
       setIsSubmitting(false);
+    }
+  }
+
+  async function unlockAccountKeys(password: string): Promise<void> {
+    try {
+      const response = await apiRequest<AccountKeysResponse>('/api/auth/keys', { method: 'GET' });
+      const privateKeys = await decryptAccountKeys(password, {
+        publicX25519Key: response.public_key,
+        publicEd25519Key: response.signing_public_key,
+        wrappedX25519PrivateKey: response.wrapped_x25519_private_key,
+        wrappedEd25519PrivateKey: response.wrapped_ed25519_private_key,
+        keyWrapNonce: response.key_wrap_nonce,
+        keyWrapSalt: response.key_wrap_salt,
+        keyWrapParams: response.key_wrap_params,
+      });
+      setActivePrivateKeys(privateKeys);
+    } catch (keyError) {
+      clearActivePrivateKeys();
+      try {
+        await apiRequest('/api/auth/logout');
+      } catch (logoutError) {
+        if (!(logoutError instanceof ApiError && logoutError.status === 401)) {
+          console.error(
+            'Could not close the session after account-key unlock failed.',
+            logoutError
+          );
+          throw new Error(
+            'Could not unlock your private keys or close the sign-in session. Please try again.',
+            { cause: keyError }
+          );
+        }
+      }
+      throw new Error('Could not unlock your private keys. Please sign in again.', {
+        cause: keyError,
+      });
     }
   }
 

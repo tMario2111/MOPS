@@ -1,70 +1,544 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router';
+import { Sidebar } from '../components/sidebar';
+import { ApiError, apiRequest } from '../lib/api';
+import { clearActivePrivateKeys, getActivePrivateKeys } from '../lib/crypto-session';
+import {
+  clearChatKey,
+  createChatKey,
+  decryptTextMessage,
+  encryptTextMessage,
+  unwrapChatKey,
+  wrapChatKey,
+  type EncryptedTextMessage,
+} from '../lib/message-crypto';
 
-interface ChatMessage {
-  id: number;
-  sender: 'Mario' | 'You';
-  text: string;
-  time: string;
+interface CurrentUser {
+  id: string;
+  username: string;
+  email: string;
 }
 
-const initialMessages: ChatMessage[] = [
-  {
-    id: 1,
-    sender: 'You',
-    text: 'Eyo, how was the Smarthack hackathon?',
-    time: '10:24 AM',
-  },
-  {
-    id: 2,
-    sender: 'Mario',
-    text: 'I played Cuphead all night.',
-    time: '10:26 AM',
-  },
-  {
-    id: 3,
-    sender: 'You',
-    text: 'The whole night?',
-    time: '10:27 AM',
-  },
-  {
-    id: 4,
-    sender: 'Mario',
-    text: 'Yeah, I kept saying “one more try.”',
-    time: '10:31 AM',
-  },
-];
+interface AccountPublicKeys {
+  public_key: string;
+  signing_public_key: string;
+}
+
+interface Friend {
+  id: string;
+  username: string;
+  public_key: string;
+  signing_public_key: string;
+}
+
+interface ChatMessage extends EncryptedTextMessage {
+  server_seq: number;
+}
+
+interface ChatConversation {
+  id: string;
+  peer_id: string;
+  peer_username: string;
+  peer_public_key: string;
+  peer_signing_public_key: string;
+  current_epoch: number;
+  latest_message: ChatMessage | null;
+  preview: string;
+}
+
+type ChatConversationIdentity = Pick<
+  ChatConversation,
+  'id' | 'peer_id' | 'peer_signing_public_key'
+>;
+
+interface ChatListResponse {
+  conversations: Omit<ChatConversation, 'preview'>[];
+}
+
+interface ChatKeyResponse {
+  epoch: number;
+  wrapped_key: string;
+}
+
+interface RenderedMessage {
+  id: string;
+  sender_id: string;
+  text: string;
+  client_timestamp: string;
+  server_seq: number;
+}
+
+async function getChatKey(
+  chatID: string,
+  epoch: number,
+  publicKey: string,
+  privateKey: Uint8Array,
+  cache: Map<string, Uint8Array>
+): Promise<Uint8Array> {
+  const cacheKey = `${chatID}:${epoch}`;
+  const existingKey = cache.get(cacheKey);
+  if (existingKey) {
+    return existingKey;
+  }
+
+  const response = await apiRequest<ChatKeyResponse>(
+    `/api/chats/${encodeURIComponent(chatID)}/key?epoch=${epoch}`,
+    { method: 'GET' }
+  );
+  if (response.epoch !== epoch) {
+    throw new Error('The server returned a key for the wrong conversation epoch.');
+  }
+  const chatKey = await unwrapChatKey(response.wrapped_key, publicKey, privateKey);
+  cache.set(cacheKey, chatKey);
+  return chatKey;
+}
+
+async function decryptMessage(
+  message: ChatMessage,
+  conversation: ChatConversationIdentity,
+  user: CurrentUser,
+  ownSigningPublicKey: string,
+  accountPublicKey: string,
+  accountPrivateKey: Uint8Array,
+  keyCache: Map<string, Uint8Array>
+): Promise<string> {
+  let senderSigningKey: string;
+  if (message.sender_id === user.id) {
+    senderSigningKey = ownSigningPublicKey;
+  } else if (message.sender_id === conversation.peer_id) {
+    senderSigningKey = conversation.peer_signing_public_key;
+  } else {
+    throw new Error('Message sender is not a member of this conversation.');
+  }
+  const chatKey = await getChatKey(
+    conversation.id,
+    message.epoch,
+    accountPublicKey,
+    accountPrivateKey,
+    keyCache
+  );
+  return decryptTextMessage(message, conversation.id, chatKey, senderSigningKey);
+}
+
+async function loadConversationList(
+  user: CurrentUser,
+  accountKeys: AccountPublicKeys,
+  accountPrivateKey: Uint8Array,
+  keyCache: Map<string, Uint8Array>
+): Promise<ChatConversation[]> {
+  const response = await apiRequest<ChatListResponse>('/api/chats', { method: 'GET' });
+  return Promise.all(
+    response.conversations.map(async (conversation) => {
+      let preview = 'No messages yet';
+      if (conversation.latest_message) {
+        try {
+          preview = await decryptMessage(
+            conversation.latest_message,
+            conversation,
+            user,
+            accountKeys.signing_public_key,
+            accountKeys.public_key,
+            accountPrivateKey,
+            keyCache
+          );
+        } catch {
+          preview = 'Unable to verify or decrypt this message';
+        }
+      }
+      return { ...conversation, preview };
+    })
+  );
+}
+
+async function openDirectConversation(
+  friend: Friend,
+  user: CurrentUser,
+  accountKeys: AccountPublicKeys,
+  keyCache: Map<string, Uint8Array>
+): Promise<string> {
+  const chatKey = await createChatKey();
+  let cacheKeyAfterCreate = false;
+  try {
+    const wrappedKeys = await Promise.all([
+      wrapChatKey(chatKey, accountKeys.public_key),
+      wrapChatKey(chatKey, friend.public_key),
+    ]);
+    const result = await apiRequest<{ id: string; created: boolean }>('/api/chats/direct', {
+      body: {
+        peer_id: friend.id,
+        chat_id: crypto.randomUUID(),
+        wrapped_keys: [
+          { user_id: user.id, wrapped_key: wrappedKeys[0] },
+          { user_id: friend.id, wrapped_key: wrappedKeys[1] },
+        ],
+      },
+    });
+    if (result.created) {
+      keyCache.set(`${result.id}:1`, chatKey);
+      cacheKeyAfterCreate = true;
+    }
+    return result.id;
+  } finally {
+    if (!cacheKeyAfterCreate) {
+      clearChatKey(chatKey);
+    }
+  }
+}
 
 export function meta() {
-  return [{ title: 'Conversation' }, { name: 'description', content: 'Conversation with Mario' }];
+  return [{ title: 'Chats' }, { name: 'description', content: 'Your private conversations' }];
 }
 
 export default function Chat() {
-  const [messages, setMessages] = useState(initialMessages);
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const friendIDFromURL = searchParams.get('friend');
+  const initialFriendID = useRef(friendIDFromURL);
+  const [user, setUser] = useState<CurrentUser | null>(null);
+  const [accountKeys, setAccountKeys] = useState<AccountPublicKeys | null>(null);
+  const [friends, setFriends] = useState<Friend[]>([]);
+  const [conversations, setConversations] = useState<ChatConversation[]>([]);
+  const [selectedConversationID, setSelectedConversationID] = useState<string | null>(null);
+  const [messages, setMessages] = useState<RenderedMessage[]>([]);
   const [draft, setDraft] = useState('');
+  const [conversationQuery, setConversationQuery] = useState('');
+  const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const keyCache = useRef(new Map<string, Uint8Array>());
+  const openingFriendID = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const selectedConversationIDRef = useRef<string | null>(null);
+  const urlConversationID = conversations.find(
+    (conversation) => conversation.peer_id === friendIDFromURL
+  )?.id;
+  const selectedConversation = conversations.find(
+    (conversation) => conversation.id === (selectedConversationID ?? urlConversationID)
+  );
+  const friendUnavailable =
+    !isLoading &&
+    friendIDFromURL !== null &&
+    !friends.some((friend) => friend.id === friendIDFromURL) &&
+    !conversations.some((conversation) => conversation.peer_id === friendIDFromURL);
+  const visibleError = error ?? (friendUnavailable ? 'That friend is not available.' : null);
+  const filteredConversations = conversations.filter((conversation) =>
+    `${conversation.peer_username} ${conversation.preview}`
+      .toLowerCase()
+      .includes(conversationQuery.trim().toLowerCase())
+  );
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadPage() {
+      const privateKeys = getActivePrivateKeys();
+      if (!privateKeys) {
+        void navigate('/login', { replace: true });
+        return;
+      }
+
+      try {
+        const [currentUser, ownKeys, friendsResult] = await Promise.all([
+          apiRequest<CurrentUser>('/api/auth/me', { method: 'GET' }),
+          apiRequest<AccountPublicKeys>('/api/auth/keys', { method: 'GET' }),
+          apiRequest<{ friends: Friend[] }>('/api/friends', { method: 'GET' }),
+        ]);
+        if (!active) {
+          return;
+        }
+        const loadedConversations = await loadConversationList(
+          currentUser,
+          ownKeys,
+          privateKeys.x25519PrivateKey,
+          keyCache.current
+        );
+        if (!active) {
+          return;
+        }
+        setUser(currentUser);
+        setAccountKeys(ownKeys);
+        setFriends(friendsResult.friends || []);
+        setConversations(loadedConversations);
+        if (!initialFriendID.current) {
+          selectedConversationIDRef.current = loadedConversations[0]?.id ?? null;
+          setSelectedConversationID(loadedConversations[0]?.id ?? null);
+        }
+      } catch (loadError) {
+        if (loadError instanceof ApiError && loadError.status === 401) {
+          clearActivePrivateKeys();
+          void navigate('/login', { replace: true });
+          return;
+        }
+        setError(loadError instanceof Error ? loadError.message : 'Could not load conversations.');
+      } finally {
+        if (active) {
+          setIsLoading(false);
+        }
+      }
+    }
+
+    void loadPage();
+    return () => {
+      active = false;
+    };
+  }, [navigate]);
+
+  useEffect(
+    () => () => {
+      for (const chatKey of keyCache.current.values()) {
+        clearChatKey(chatKey);
+      }
+      keyCache.current.clear();
+    },
+    []
+  );
+
+  useEffect(() => {
+    selectedConversationIDRef.current = selectedConversation?.id ?? null;
+  }, [selectedConversation?.id]);
+
+  useEffect(() => {
+    if (
+      isLoading ||
+      !friendIDFromURL ||
+      !user ||
+      !accountKeys ||
+      openingFriendID.current === friendIDFromURL
+    ) {
+      return;
+    }
+
+    const existing = conversations.find((conversation) => conversation.peer_id === friendIDFromURL);
+    if (existing) {
+      selectedConversationIDRef.current = existing.id;
+      return;
+    }
+
+    const friend = friends.find((candidate) => candidate.id === friendIDFromURL);
+    if (!friend) {
+      return;
+    }
+
+    const privateKeys = getActivePrivateKeys();
+    if (!privateKeys) {
+      void navigate('/login', { replace: true });
+      return;
+    }
+    openingFriendID.current = friend.id;
+    void (async () => {
+      try {
+        const conversationID = await openDirectConversation(
+          friend,
+          user,
+          accountKeys,
+          keyCache.current
+        );
+        const refreshed = await loadConversationList(
+          user,
+          accountKeys,
+          privateKeys.x25519PrivateKey,
+          keyCache.current
+        );
+        setConversations(refreshed);
+        selectedConversationIDRef.current = conversationID;
+        setSelectedConversationID(conversationID);
+        setError(null);
+      } catch (openError) {
+        if (openError instanceof ApiError && openError.status === 401) {
+          clearActivePrivateKeys();
+          void navigate('/login', { replace: true });
+          return;
+        }
+        setError(openError instanceof Error ? openError.message : 'Could not open conversation.');
+      } finally {
+        openingFriendID.current = null;
+        setSearchParams({}, { replace: true });
+      }
+    })();
+  }, [
+    accountKeys,
+    conversations,
+    friends,
+    friendIDFromURL,
+    isLoading,
+    navigate,
+    setSearchParams,
+    user,
+  ]);
+
+  useEffect(() => {
+    if (!selectedConversation || !user || !accountKeys) {
+      return;
+    }
+    const conversation = selectedConversation;
+    const currentUser = user;
+    const ownKeys = accountKeys;
+
+    let active = true;
+    const privateKeys = getActivePrivateKeys();
+    if (!privateKeys) {
+      void navigate('/login', { replace: true });
+      return;
+    }
+    const unlockedPrivateKeys = privateKeys;
+
+    async function loadMessages() {
+      setIsLoadingMessages(true);
+      setError(null);
+      try {
+        const response = await apiRequest<{ messages: ChatMessage[] }>(
+          `/api/chats/${encodeURIComponent(conversation.id)}/messages`,
+          { method: 'GET' }
+        );
+        const rendered = await Promise.all(
+          response.messages.map(async (message) => {
+            try {
+              const text = await decryptMessage(
+                message,
+                conversation,
+                currentUser,
+                ownKeys.signing_public_key,
+                ownKeys.public_key,
+                unlockedPrivateKeys.x25519PrivateKey,
+                keyCache.current
+              );
+              return {
+                id: message.id,
+                sender_id: message.sender_id,
+                text,
+                client_timestamp: message.client_timestamp,
+                server_seq: message.server_seq,
+              };
+            } catch {
+              return {
+                id: message.id,
+                sender_id: message.sender_id,
+                text: 'Unable to verify or decrypt this message',
+                client_timestamp: message.client_timestamp,
+                server_seq: message.server_seq,
+              };
+            }
+          })
+        );
+        if (active) {
+          setMessages(rendered);
+        }
+      } catch (loadError) {
+        if (loadError instanceof ApiError && loadError.status === 401) {
+          clearActivePrivateKeys();
+          void navigate('/login', { replace: true });
+          return;
+        }
+        if (active) {
+          setError(loadError instanceof Error ? loadError.message : 'Could not load messages.');
+        }
+      } finally {
+        if (active) {
+          setIsLoadingMessages(false);
+        }
+      }
+    }
+
+    void loadMessages();
+    return () => {
+      active = false;
+    };
+  }, [accountKeys, navigate, selectedConversation, user]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages]);
 
-  function sendMessage(event: FormEvent<HTMLFormElement>) {
+  async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text) {
+    if (!text || !selectedConversation || !user || !accountKeys) {
+      return;
+    }
+    const sourceConversationID = selectedConversation.id;
+    const privateKeys = getActivePrivateKeys();
+    if (!privateKeys) {
+      void navigate('/login', { replace: true });
       return;
     }
 
-    setMessages((currentMessages) => [
-      ...currentMessages,
-      {
-        id: Date.now(),
-        sender: 'You',
+    setIsSending(true);
+    setError(null);
+    try {
+      const chatKey = await getChatKey(
+        selectedConversation.id,
+        selectedConversation.current_epoch,
+        accountKeys.public_key,
+        privateKeys.x25519PrivateKey,
+        keyCache.current
+      );
+      const encrypted = await encryptTextMessage(
         text,
-        time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-      },
-    ]);
-    setDraft('');
+        selectedConversation.id,
+        selectedConversation.current_epoch,
+        crypto.randomUUID(),
+        user.id,
+        chatKey,
+        privateKeys.ed25519PrivateKey
+      );
+      const saved = await apiRequest<ChatMessage>(
+        `/api/chats/${encodeURIComponent(selectedConversation.id)}/messages`,
+        {
+          body: {
+            id: encrypted.id,
+            epoch: encrypted.epoch,
+            type: encrypted.type,
+            ciphertext: encrypted.ciphertext,
+            nonce: encrypted.nonce,
+            signature: encrypted.signature,
+            client_timestamp: encrypted.client_timestamp,
+          },
+        }
+      );
+      const decrypted = await decryptTextMessage(
+        saved,
+        selectedConversation.id,
+        chatKey,
+        accountKeys.signing_public_key
+      );
+      if (selectedConversationIDRef.current === sourceConversationID) {
+        setMessages((current) => [
+          ...current,
+          {
+            id: saved.id,
+            sender_id: saved.sender_id,
+            text: decrypted,
+            client_timestamp: saved.client_timestamp,
+            server_seq: saved.server_seq,
+          },
+        ]);
+        setDraft('');
+      }
+      setConversations((current) =>
+        current.map((conversation) => {
+          if (conversation.id !== sourceConversationID) {
+            return conversation;
+          }
+          const currentSequence = conversation.latest_message?.server_seq ?? 0;
+          return saved.server_seq > currentSequence
+            ? { ...conversation, preview: decrypted, latest_message: saved }
+            : conversation;
+        })
+      );
+    } catch (sendError) {
+      if (sendError instanceof ApiError && sendError.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      if (selectedConversationIDRef.current === sourceConversationID) {
+        setError(sendError instanceof Error ? sendError.message : 'Could not send this message.');
+      }
+    } finally {
+      setIsSending(false);
+    }
   }
 
   function handleMessageKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -75,100 +549,479 @@ export default function Chat() {
   }
 
   return (
-    <main className="min-h-dvh bg-canvas px-3 py-4 text-fg sm:px-6 sm:py-8">
-      <section className="mx-auto flex h-[calc(100dvh-2rem)] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-line bg-card shadow-card sm:h-[calc(100dvh-4rem)]">
-        <header className="flex items-center gap-3 border-b border-line px-4 py-4 sm:px-7">
-          <div
-            className="flex size-11 shrink-0 items-center justify-center rounded-full bg-accent-soft text-sm font-semibold text-accent"
-            aria-hidden="true"
+    <main className="chat-screen flex h-dvh overflow-hidden bg-canvas text-fg">
+      <div className="hidden shrink-0 lg:block">
+        <Sidebar currentUser={user} />
+      </div>
+      <div className="flex min-w-0 flex-1 p-3 sm:p-5">
+        <section className="mx-auto flex min-h-0 w-full max-w-[1440px] overflow-hidden rounded-xl border border-line bg-card shadow-card">
+          <aside
+            className={`chat-list-panel w-full shrink-0 border-r border-line sm:w-[300px] lg:w-[344px] ${
+              selectedConversation ? 'hidden sm:flex' : 'flex'
+            } flex-col`}
+            aria-label="Conversations"
           >
-            M
-          </div>
-          <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold">Mario</h1>
-            <p className="mt-1 flex items-center gap-1.5 text-xs text-accent">
-              <span className="size-1.5 rounded-full bg-accent" aria-hidden="true" />
-              Online now
-            </p>
-          </div>
-        </header>
-
-        <div className="flex-1 space-y-6 overflow-y-auto px-4 py-6 sm:px-10 sm:py-8">
-          <div className="flex items-center gap-4 text-[11px] text-muted">
-            <span className="h-px flex-1 bg-line" />
-            Today
-            <span className="h-px flex-1 bg-line" />
-          </div>
-
-          <ol className="space-y-5" aria-label="Conversation messages">
-            {messages.map((message) => {
-              const isOutgoing = message.sender === 'You';
-
-              return (
-                <li
-                  className={`flex items-end gap-2.5 ${isOutgoing ? 'justify-end' : ''}`}
-                  key={message.id}
+            <header className="border-b border-line px-5 pb-4 pt-5">
+              <p className="text-[9px] font-medium uppercase tracking-[0.14em] text-muted">
+                Your private space
+              </p>
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h1 className="text-2xl font-semibold tracking-tight">Chats</h1>
+                  <span className="rounded-md bg-field px-1.5 py-0.5 text-[10px] text-muted">
+                    {conversations.length.toString().padStart(2, '0')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void navigate('/friends')}
+                  className="flex size-8 items-center justify-center rounded-lg border border-line text-muted transition hover:bg-field hover:text-fg"
+                  aria-label="Find a friend to start a conversation"
+                  title="Find a friend to start a conversation"
                 >
-                  {!isOutgoing && (
-                    <div
-                      className="flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent"
-                      aria-hidden="true"
-                    >
-                      M
-                    </div>
-                  )}
-                  <div className={`max-w-[85%] sm:max-w-[70%] ${isOutgoing ? 'text-right' : ''}`}>
-                    <p
-                      className={`rounded-2xl px-4 py-3 text-left text-sm leading-6 ${
-                        isOutgoing
-                          ? 'rounded-br-sm bg-accent text-on-accent'
-                          : 'rounded-bl-sm bg-field text-fg'
-                      }`}
-                    >
-                      {message.text}
-                    </p>
-                    <time className="mt-1.5 block px-1 text-[10px] text-muted">{message.time}</time>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-          <div ref={messagesEndRef} />
-        </div>
-
-        <footer className="border-t border-line p-4 sm:px-7 sm:py-5">
-          <form onSubmit={sendMessage}>
-            <div className="flex items-center gap-2 rounded-xl border border-line bg-field p-2">
-              <button
-                className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted"
-                type="button"
-                aria-label="Attachments are not available"
-                disabled
+                  <PlusIcon />
+                </button>
+              </div>
+              <p className="mt-1 text-xs text-muted">Your one-to-one conversations</p>
+              <label className="relative mt-4 block">
+                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-muted">
+                  <SearchIcon />
+                </span>
+                <input
+                  className="h-10 w-full rounded-lg border border-transparent bg-field pl-9 pr-3 text-xs text-fg outline-none placeholder:text-muted focus:border-accent"
+                  type="search"
+                  aria-label="Search conversations"
+                  placeholder="Search conversations"
+                  value={conversationQuery}
+                  onChange={(event) => setConversationQuery(event.currentTarget.value)}
+                />
+              </label>
+              <div className="mt-3 flex items-center gap-2 text-[11px]">
+                <span className="rounded-md bg-card px-3 py-1.5 font-medium text-fg">
+                  All messages
+                </span>
+                <span aria-disabled="true" className="px-2 py-1.5 text-muted/60">
+                  Unread
+                </span>
+              </div>
+            </header>
+            {visibleError && (
+              <p
+                className="mx-4 mt-4 rounded-lg bg-danger/10 px-3 py-2 text-xs text-danger"
+                role="alert"
               >
-                <PaperclipIcon />
-              </button>
-              <textarea
-                className="min-h-9 flex-1 resize-none bg-transparent px-1 py-2 text-sm text-fg outline-none placeholder:text-muted"
-                aria-label="Message"
-                placeholder="Write a message..."
-                rows={1}
-                value={draft}
-                onChange={(event) => setDraft(event.currentTarget.value)}
-                onKeyDown={handleMessageKeyDown}
-              />
-              <button
-                className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-                type="submit"
-                aria-label="Send message"
-                disabled={!draft.trim()}
-              >
-                <SendIcon />
-              </button>
+                {visibleError}
+              </p>
+            )}
+            <div className="flex-1 overflow-y-auto px-2 py-3">
+              {isLoading ? (
+                <p className="px-3 py-5 text-sm text-muted">Loading conversations...</p>
+              ) : conversations.length === 0 ? (
+                <p className="px-3 py-5 text-sm text-muted">
+                  No conversations yet. Open a chat from your friends list.
+                </p>
+              ) : filteredConversations.length === 0 ? (
+                <p className="px-3 py-5 text-sm text-muted">No conversations match your search.</p>
+              ) : (
+                <ul className="space-y-1">
+                  {filteredConversations.map((conversation) => (
+                    <li key={conversation.id}>
+                      <button
+                        type="button"
+                        aria-pressed={
+                          (selectedConversationID ?? urlConversationID) === conversation.id
+                        }
+                        onClick={() => {
+                          setError(null);
+                          setSearchParams({}, { replace: true });
+                          selectedConversationIDRef.current = conversation.id;
+                          setSelectedConversationID(conversation.id);
+                        }}
+                        className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition ${
+                          (selectedConversationID ?? urlConversationID) === conversation.id
+                            ? 'bg-accent-soft'
+                            : 'hover:bg-field/70'
+                        }`}
+                      >
+                        <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
+                          {conversation.peer_username.slice(0, 2).toUpperCase()}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium">
+                            {conversation.peer_username}
+                          </span>
+                          <span className="mt-1 block truncate text-[11px] text-muted">
+                            {conversation.preview}
+                          </span>
+                        </span>
+                        {conversation.latest_message && (
+                          <time className="self-start pt-0.5 text-[9px] text-muted">
+                            {formatConversationTime(conversation.latest_message.client_timestamp)}
+                          </time>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-          </form>
-        </footer>
-      </section>
+            <div className="flex items-center gap-2 border-t border-line px-4 py-3 text-[10px] text-muted">
+              <LockIcon />
+              Private conversations. Peace of mind.
+            </div>
+          </aside>
+
+          <div
+            className={`chat-conversation-panel min-w-0 flex-1 flex-col ${
+              selectedConversation ? 'flex' : 'hidden sm:flex'
+            }`}
+          >
+            {selectedConversation ? (
+              <>
+                <header className="flex items-center gap-3 border-b border-line px-4 py-4 sm:px-7">
+                  <button
+                    className="rounded-lg px-2 py-1 text-sm text-muted hover:bg-field sm:hidden"
+                    type="button"
+                    onClick={() => {
+                      selectedConversationIDRef.current = null;
+                      setSelectedConversationID(null);
+                      setSearchParams({}, { replace: true });
+                    }}
+                    aria-label="Back to conversations"
+                  >
+                    ←
+                  </button>
+                  <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
+                    {selectedConversation.peer_username.slice(0, 2).toUpperCase()}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="truncate text-sm font-semibold">
+                      {selectedConversation.peer_username}
+                    </h2>
+                    <p className="mt-1 text-xs text-muted">Connected friend</p>
+                  </div>
+                  <span className="hidden items-center gap-1.5 rounded-full border border-line px-2.5 py-1.5 text-[10px] text-accent sm:inline-flex">
+                    <LockIcon />
+                    End-to-end encrypted
+                  </span>
+                  <div className="hidden items-center gap-1 border-l border-line pl-3 sm:flex">
+                    <button
+                      type="button"
+                      disabled
+                      aria-label="Search messages is unavailable"
+                      className="flex size-8 items-center justify-center rounded-lg text-muted opacity-60"
+                    >
+                      <SearchIcon />
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      aria-label="More conversation actions are unavailable"
+                      className="flex size-8 items-center justify-center rounded-lg text-muted opacity-60"
+                    >
+                      <MoreIcon />
+                    </button>
+                  </div>
+                </header>
+
+                <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-10 sm:py-7">
+                  {isLoadingMessages ? (
+                    <p className="text-center text-xs text-muted">Loading messages...</p>
+                  ) : messages.length === 0 ? (
+                    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+                      <div className="mb-4 flex size-16 items-center justify-center rounded-2xl border border-line bg-field text-accent">
+                        <ShieldIcon />
+                      </div>
+                      <h3 className="text-lg font-medium">Your conversations stay yours.</h3>
+                      <p className="mt-2 max-w-sm text-sm leading-6 text-muted">
+                        Send a message to start a private conversation with{' '}
+                        {selectedConversation.peer_username}.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {messages[0] && (
+                        <div
+                          className="mx-auto mb-5 flex max-w-3xl items-center gap-3"
+                          aria-label={formatMessageDate(messages[0].client_timestamp)}
+                        >
+                          <span className="h-px flex-1 bg-line" />
+                          <span className="text-[10px] text-muted">
+                            {formatMessageDate(messages[0].client_timestamp)}
+                          </span>
+                          <span className="h-px flex-1 bg-line" />
+                        </div>
+                      )}
+                      <div className="mx-auto mb-7 flex max-w-md items-start gap-2.5 rounded-lg border border-line/80 bg-field/60 px-3 py-2.5 text-[11px] leading-5 text-muted">
+                        <LockIcon />
+                        <span>
+                          Messages are end-to-end encrypted. Only you and{' '}
+                          {selectedConversation.peer_username} can read them.
+                        </span>
+                      </div>
+                      <ol
+                        className="mx-auto max-w-3xl space-y-2"
+                        aria-label="Conversation messages"
+                      >
+                        {messages.map((message, index) => {
+                          const isOutgoing = message.sender_id === user?.id;
+                          const previous = messages[index - 1];
+                          const startsNewDay =
+                            previous !== undefined &&
+                            getLocalDateKey(previous.client_timestamp) !==
+                              getLocalDateKey(message.client_timestamp);
+                          const startsNewGroup =
+                            previous === undefined ||
+                            startsNewDay ||
+                            previous.sender_id !== message.sender_id;
+                          const showAvatar = !isOutgoing && startsNewGroup;
+                          return (
+                            <li className={`${startsNewDay ? 'pt-4' : ''}`} key={message.id}>
+                              {startsNewDay && (
+                                <div
+                                  className="mb-5 flex items-center gap-3"
+                                  aria-label={formatMessageDate(message.client_timestamp)}
+                                >
+                                  <span className="h-px flex-1 bg-line" />
+                                  <span className="text-[10px] text-muted">
+                                    {formatMessageDate(message.client_timestamp)}
+                                  </span>
+                                  <span className="h-px flex-1 bg-line" />
+                                </div>
+                              )}
+                              <div
+                                className={`flex items-end gap-2.5 ${isOutgoing ? 'justify-end' : ''}`}
+                              >
+                                {!isOutgoing && (
+                                  <span
+                                    className={`flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent ${
+                                      showAvatar ? '' : 'invisible'
+                                    }`}
+                                    aria-hidden="true"
+                                  >
+                                    {selectedConversation.peer_username.slice(0, 1).toUpperCase()}
+                                  </span>
+                                )}
+                                <div
+                                  className={`max-w-[85%] sm:max-w-[70%] ${
+                                    isOutgoing ? 'text-right' : ''
+                                  }`}
+                                >
+                                  <p
+                                    className={`rounded-2xl px-4 py-2.5 text-left text-sm leading-6 ${
+                                      isOutgoing
+                                        ? `bg-[#214e49] text-[#e0f3ed] ${
+                                            startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
+                                          }`
+                                        : `bg-[#1d2a36] text-fg ${
+                                            startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
+                                          }`
+                                    }`}
+                                  >
+                                    {message.text}
+                                  </p>
+                                  <time className="mt-1 block px-1 text-[9px] text-muted">
+                                    {formatMessageTime(message.client_timestamp)}
+                                  </time>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    </>
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                <footer className="border-t border-line px-4 py-4 sm:px-7 sm:py-4">
+                  <form onSubmit={(event) => void sendMessage(event)}>
+                    <div className="mx-auto flex max-w-3xl items-center gap-2 rounded-xl border border-line bg-[#101820] p-2">
+                      <button
+                        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted opacity-60"
+                        type="button"
+                        aria-label="Attachments are not available"
+                        disabled
+                      >
+                        <PaperclipIcon />
+                      </button>
+                      <textarea
+                        className="min-h-9 flex-1 resize-none bg-transparent px-1 py-2 text-xs text-fg outline-none placeholder:text-muted"
+                        aria-label="Message"
+                        placeholder="Write a message…"
+                        rows={1}
+                        value={draft}
+                        onChange={(event) => setDraft(event.currentTarget.value)}
+                        onKeyDown={handleMessageKeyDown}
+                        disabled={isSending}
+                      />
+                      <button
+                        className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                        type="submit"
+                        aria-label="Send message"
+                        disabled={!draft.trim() || isSending}
+                      >
+                        <SendIcon />
+                      </button>
+                    </div>
+                    <div className="mx-auto mt-2 flex max-w-3xl items-center justify-between gap-3 px-1 text-[9px] text-muted">
+                      <span className="inline-flex items-center gap-1.5">
+                        <LockIcon />
+                        End-to-end encrypted
+                      </span>
+                      <span>Enter to send · Shift + Enter for a new line</span>
+                    </div>
+                    {error && (
+                      <p className="mx-auto mt-2 max-w-3xl text-xs text-danger" role="alert">
+                        {error}
+                      </p>
+                    )}
+                  </form>
+                </footer>
+              </>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-8 text-center">
+                <div className="max-w-sm">
+                  <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-2xl border border-line bg-field text-accent">
+                    <ShieldIcon />
+                  </div>
+                  <h2 className="text-lg font-semibold">Your conversations stay yours.</h2>
+                  <p className="mt-2 text-sm leading-6 text-muted">
+                    Choose a conversation or open one from your friends list.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
     </main>
+  );
+}
+
+function formatMessageTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return 'Time unavailable';
+  }
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+function formatConversationTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+function getLocalDateKey(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+function formatMessageDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return 'Date unavailable';
+  }
+  const today = new Date();
+  if (getLocalDateKey(value) === getLocalDateKey(today.toISOString())) {
+    return 'Today';
+  }
+  return date.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
+function LockIcon() {
+  return (
+    <svg
+      className="size-3"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5" y="10" width="14" height="11" rx="3" />
+      <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+    </svg>
+  );
+}
+
+function ShieldIcon() {
+  return (
+    <svg
+      className="size-8"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" />
+      <path d="m8.5 12 2.5 2.5 4.5-5" />
+    </svg>
+  );
+}
+
+function SearchIcon() {
+  return (
+    <svg
+      className="size-[17px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="m16 16 4 4" />
+    </svg>
+  );
+}
+
+function MoreIcon() {
+  return (
+    <svg
+      className="size-[18px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="5" cy="12" r="1" />
+      <circle cx="12" cy="12" r="1" />
+      <circle cx="19" cy="12" r="1" />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg
+      className="size-[17px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 5v14M5 12h14" />
+    </svg>
   );
 }
 

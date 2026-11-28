@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { ApiError, apiRequest } from '../lib/api';
+import { clearActivePrivateKeys } from '../lib/crypto-session';
 import { ShieldIcon } from '~/components/auth-layout';
 import { Sidebar } from '~/components/sidebar';
 import { UserSearch, type UserSearchResult } from '~/components/user-search';
@@ -15,6 +16,7 @@ interface Friend {
   id: string;
   username: string;
   public_key: string;
+  signing_public_key: string;
   since: string;
 }
 
@@ -59,6 +61,7 @@ export default function Friends() {
         setRequests(requestsRes.requests || []);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
+          clearActivePrivateKeys();
           void navigate('/login', { replace: true });
           return;
         }
@@ -253,7 +256,12 @@ export default function Friends() {
                               <span className="text-xs text-muted">Online</span>
                             </td>
                             <td className="px-6 py-4 text-right">
-                              <button className="rounded-lg border border-line bg-field px-3 py-1.5 text-xs font-medium transition hover:bg-card">
+                              <button
+                                onClick={() =>
+                                  void navigate(`/chats?friend=${encodeURIComponent(friend.id)}`)
+                                }
+                                className="rounded-lg border border-line bg-field px-3 py-1.5 text-xs font-medium transition hover:bg-card"
+                              >
                                 Message
                               </button>
                             </td>

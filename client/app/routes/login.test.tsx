@@ -14,6 +14,9 @@ const mocks = vi.hoisted(() => ({
   startOpaqueLogin: vi.fn(),
   finishOpaqueLogin: vi.fn(),
   clearOpaqueSecrets: vi.fn(),
+  decryptAccountKeys: vi.fn(),
+  setActivePrivateKeys: vi.fn(),
+  clearActivePrivateKeys: vi.fn(),
 }));
 
 vi.mock('../lib/api', async (importOriginal) => {
@@ -26,6 +29,12 @@ vi.mock('../lib/crypto', () => ({
   startOpaqueLogin: mocks.startOpaqueLogin,
   finishOpaqueLogin: mocks.finishOpaqueLogin,
   clearOpaqueSecrets: mocks.clearOpaqueSecrets,
+  decryptAccountKeys: mocks.decryptAccountKeys,
+}));
+
+vi.mock('../lib/crypto-session', () => ({
+  setActivePrivateKeys: mocks.setActivePrivateKeys,
+  clearActivePrivateKeys: mocks.clearActivePrivateKeys,
 }));
 
 vi.mock('react-router', async () => {
@@ -49,6 +58,32 @@ describe('Login TOTP flow', () => {
       .mockResolvedValue({ request: 'opaque-request', session: {} });
     mocks.finishOpaqueLogin.mockReset().mockResolvedValue({ finish: 'opaque-finish' });
     mocks.clearOpaqueSecrets.mockReset();
+    mocks.decryptAccountKeys.mockReset().mockResolvedValue({
+      x25519PrivateKey: new Uint8Array(32),
+      ed25519PrivateKey: new Uint8Array(64),
+    });
+    mocks.setActivePrivateKeys.mockReset();
+    mocks.clearActivePrivateKeys.mockReset();
+    mocks.apiRequest.mockImplementation((path: string) => {
+      if (path === '/api/auth/keys') {
+        return Promise.resolve({
+          public_key: 'public-key',
+          signing_public_key: 'signing-public-key',
+          wrapped_x25519_private_key: 'wrapped-x25519-key',
+          wrapped_ed25519_private_key: 'wrapped-ed25519-key',
+          key_wrap_nonce: 'nonce',
+          key_wrap_salt: 'salt',
+          key_wrap_params: {
+            algorithm: 'argon2id13',
+            opsLimit: 1,
+            memLimit: 1,
+            keyLength: 32,
+            version: 1,
+          },
+        });
+      }
+      return Promise.resolve(undefined);
+    });
     mocks.locationState.value = null;
   });
 
@@ -125,11 +160,19 @@ describe('Login TOTP flow', () => {
     mocks.apiRequest.mockResolvedValueOnce(undefined);
     await submit(form);
 
-    expect(mocks.apiRequest).toHaveBeenLastCalledWith('/api/auth/login/totp', {
+    expect(mocks.apiRequest).toHaveBeenCalledWith('/api/auth/login/totp', {
       body: { challenge_id: 'challenge-id', code: '123456' },
     });
     expect(mocks.navigate).toHaveBeenCalledWith('/friends');
     expect(mocks.clearOpaqueSecrets).toHaveBeenCalledWith({ finish: 'opaque-finish' });
+    expect(mocks.decryptAccountKeys).toHaveBeenCalledWith(
+      'correct horse battery staple',
+      expect.objectContaining({
+        publicX25519Key: 'public-key',
+        publicEd25519Key: 'signing-public-key',
+      })
+    );
+    expect(mocks.setActivePrivateKeys).toHaveBeenCalled();
   });
 
   it('allows recovery-code login and clears a rejected code', async () => {
@@ -210,9 +253,78 @@ describe('Login TOTP flow', () => {
     mocks.apiRequest
       .mockResolvedValueOnce({ login_id: 'login-id', opaque_response: 'opaque-response' })
       .mockResolvedValueOnce({ user_id: 'user-id' });
-    await submitCredentials();
+    const root = await submitCredentials();
     expect(mocks.navigate).toHaveBeenCalledWith('/friends');
     expect(mocks.clearOpaqueSecrets).toHaveBeenCalledWith({ finish: 'opaque-finish' });
+    expect(mocks.decryptAccountKeys).toHaveBeenCalledWith(
+      'correct horse battery staple',
+      expect.objectContaining({
+        publicX25519Key: 'public-key',
+        publicEd25519Key: 'signing-public-key',
+      })
+    );
+    expect(mocks.setActivePrivateKeys).toHaveBeenCalled();
+    expect(root.textContent).not.toContain('Could not unlock your private keys.');
+  });
+
+  it.each([
+    [
+      'an expired session',
+      new ApiError('expired', 401),
+      'Could not unlock your private keys. Please sign in again.',
+    ],
+    [
+      'a logout error',
+      new ApiError('service unavailable', 503),
+      'Could not unlock your private keys or close the sign-in session. Please try again.',
+    ],
+  ])(
+    'clears private keys when account-key retrieval fails with %s',
+    async (_name, logoutError, message) => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mocks.apiRequest
+        .mockResolvedValueOnce({ login_id: 'login-id', opaque_response: 'opaque-response' })
+        .mockResolvedValueOnce({ user_id: 'user-id' })
+        .mockRejectedValueOnce(new Error('keys unavailable'))
+        .mockRejectedValueOnce(logoutError);
+
+      const root = await submitCredentials();
+
+      expect(root.textContent).toContain(message);
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/auth/logout');
+      expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+      if (logoutError instanceof ApiError && logoutError.status === 503) {
+        expect(consoleError).toHaveBeenCalledWith(
+          'Could not close the session after account-key unlock failed.',
+          logoutError
+        );
+      } else {
+        expect(consoleError).not.toHaveBeenCalled();
+      }
+      consoleError.mockRestore();
+    }
+  );
+
+  it('clears the accepted two-factor challenge when account keys cannot be unlocked', async () => {
+    const root = await enterTOTPChallenge();
+    const inputs = root.querySelectorAll<HTMLInputElement>(
+      '[aria-label^="Authenticator code character"]'
+    );
+    inputs.forEach((input, index) => setInputValue(input, String(index + 1)));
+    const form = root.querySelector('form');
+    if (!form) throw new Error('Missing TOTP form');
+    mocks.apiRequest
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('keys unavailable'))
+      .mockResolvedValueOnce(undefined);
+
+    await submit(form);
+
+    expect(root.textContent).toContain('Could not unlock your private keys. Please sign in again.');
+    expect(root.querySelector('h1')?.textContent).toBe('Welcome back');
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+    expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
   it('rejects a malformed login start response', async () => {

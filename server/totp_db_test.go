@@ -655,3 +655,50 @@ func TestCurrentUserReportsTOTPStatus(t *testing.T) {
 	status, response = callAuthenticatedJSONHandler(t, handler.currentUser, userID, ``)
 	assertErrorResponse(t, status, response, http.StatusNotFound, "user not found")
 }
+
+func TestAccountKeysReturnsWrappedKeys(t *testing.T) {
+	handler, mock := newSQLMockTOTPHandler(t)
+	userID := uuid.New()
+	keyWrapParams := []byte(`{"algorithm":"argon2id13","opsLimit":1,"memLimit":65536,"keyLength":32,"version":1}`)
+	mock.ExpectQuery(selectUserQuery).WillReturnRows(sqlmock.NewRows([]string{
+		"public_key",
+		"signing_public_key",
+		"wrapped_x25519_private_key",
+		"wrapped_ed25519_private_key",
+		"key_wrap_nonce",
+		"key_wrap_salt",
+		"key_wrap_params",
+	}).AddRow("x25519-public", "ed25519-public", "wrapped-x25519", "wrapped-ed25519", "nonce", "salt", keyWrapParams))
+
+	status, response := callAuthenticatedJSONHandler(t, handler.accountKeys, userID, ``)
+	if status != http.StatusOK {
+		t.Fatalf("account keys status = %d, want %d (response %v)", status, http.StatusOK, response)
+	}
+	for key, want := range map[string]any{
+		"public_key":                  "x25519-public",
+		"signing_public_key":          "ed25519-public",
+		"wrapped_x25519_private_key":  "wrapped-x25519",
+		"wrapped_ed25519_private_key": "wrapped-ed25519",
+		"key_wrap_nonce":              "nonce",
+		"key_wrap_salt":               "salt",
+	} {
+		if response[key] != want {
+			t.Errorf("%s = %v, want %v", key, response[key], want)
+		}
+	}
+	params, ok := response["key_wrap_params"].(map[string]any)
+	if !ok || params["algorithm"] != "argon2id13" {
+		t.Errorf("key_wrap_params = %v, want Argon2id parameters", response["key_wrap_params"])
+	}
+	if _, leaked := response["opaque_record"]; leaked {
+		t.Error("account keys response exposes the OPAQUE record")
+	}
+}
+
+func TestAccountKeysReturnsNotFoundWhenUserIsMissing(t *testing.T) {
+	handler, mock := newSQLMockTOTPHandler(t)
+	mock.ExpectQuery(selectUserQuery).WillReturnRows(emptyUserRows())
+
+	status, response := callAuthenticatedJSONHandler(t, handler.accountKeys, uuid.New(), ``)
+	assertErrorResponse(t, status, response, http.StatusNotFound, "user keys not found")
+}

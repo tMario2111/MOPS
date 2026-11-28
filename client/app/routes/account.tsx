@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 
 import { ApiError, apiRequest } from '../lib/api';
+import { clearActivePrivateKeys } from '../lib/crypto-session';
 
 interface CurrentUser {
   id: string;
@@ -42,6 +43,7 @@ export default function Account() {
         }
         // No valid session: send the visitor to the login page.
         if (loadError instanceof ApiError && loadError.status === 401) {
+          clearActivePrivateKeys();
           void navigate('/login', { replace: true });
           return;
         }
@@ -60,10 +62,12 @@ export default function Account() {
     setIsLoggingOut(true);
     try {
       await apiRequest('/api/auth/logout');
+      clearActivePrivateKeys();
       void navigate('/login');
     } catch (logoutError) {
       // A 401 means the session is already gone, which is what logout wants.
       if (logoutError instanceof ApiError && logoutError.status === 401) {
+        clearActivePrivateKeys();
         void navigate('/login');
         return;
       }

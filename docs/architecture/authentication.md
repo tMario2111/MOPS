@@ -227,6 +227,13 @@ password or plaintext private keys.
    two-factor sign-in for that account for 15 minutes; the challenge that
    reaches the limit is invalidated. A valid second factor clears the failed
    attempt counter.
+8. After authentication is complete (after TOTP, when enabled), the client
+   requests `GET /api/auth/keys`. The response contains the public identity
+   keys and password-wrapped private-key material. The client unwraps those
+   keys locally using the password entered for this sign-in. If two-factor
+   verification is pending, the password remains only in browser memory until
+   that verification finishes. Decrypted private keys are held in browser
+   memory and cleared on logout; they are never sent back to the server.
 
 ## Optional TOTP two-factor authentication
 
