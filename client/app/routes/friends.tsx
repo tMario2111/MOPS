@@ -39,6 +39,10 @@ export default function Friends() {
   const [friends, setFriends] = useState<Friend[]>([]);
   const [requests, setRequests] = useState<FriendRequest[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [friendQuery, setFriendQuery] = useState('');
+  const [removingFriendID, setRemovingFriendID] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [removeSuccess, setRemoveSuccess] = useState<string | null>(null);
 
   // Add friend state
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
@@ -116,8 +120,40 @@ export default function Friends() {
     }
   };
 
+  const handleRemoveFriend = async (friend: Friend) => {
+    if (
+      !window.confirm(
+        `Remove @${friend.username} from your friends? Your chat history will remain.`
+      )
+    ) {
+      return;
+    }
+
+    setRemoveError(null);
+    setRemoveSuccess(null);
+    setRemovingFriendID(friend.id);
+    try {
+      await apiRequest(`/api/friends/${encodeURIComponent(friend.id)}`, { method: 'DELETE' });
+      setFriends((current) => current.filter((item) => item.id !== friend.id));
+      setRemoveSuccess(`@${friend.username} was removed from your friends.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      setRemoveError(err instanceof Error ? err.message : 'Could not remove friend.');
+    } finally {
+      setRemovingFriendID(null);
+    }
+  };
+
   const incomingRequests = requests.filter((r) => r.is_incoming);
   const friendUsernames = new Set(friends.map((friend) => friend.username));
+  const normalizedFriendQuery = friendQuery.trim().toLowerCase();
+  const filteredFriends = friends.filter((friend) =>
+    friend.username.toLowerCase().includes(normalizedFriendQuery)
+  );
 
   const searchActionFor = (user: UserSearchResult) => {
     if (pendingUsername === user.username) {
@@ -191,7 +227,7 @@ export default function Friends() {
             )}
 
             {/* Tabs Bar */}
-            <div className="flex gap-6 border-b border-line">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line">
               <button
                 onClick={() => setActiveTab('all')}
                 className={`pb-3 text-sm font-medium transition border-b-2 ${
@@ -216,10 +252,38 @@ export default function Friends() {
                   {requests.length}
                 </span>
               </button>
+              {activeTab === 'all' && (
+                <label className="mb-2 block w-full sm:mb-0 sm:w-56">
+                  <span className="sr-only">Search friends</span>
+                  <input
+                    className="h-9 w-full rounded-lg border border-line bg-field px-3 text-xs text-fg outline-none placeholder:text-muted focus:border-accent"
+                    type="search"
+                    placeholder="Find a friend"
+                    value={friendQuery}
+                    onChange={(event) => setFriendQuery(event.currentTarget.value)}
+                  />
+                </label>
+              )}
             </div>
 
             {/* Table Content */}
             <div className="flex-1">
+              {removeError && (
+                <p
+                  className="mb-3 rounded-lg bg-danger/10 px-3 py-2 text-xs text-danger"
+                  role="alert"
+                >
+                  {removeError}
+                </p>
+              )}
+              {removeSuccess && (
+                <p
+                  className="mb-3 rounded-lg bg-accent-soft px-3 py-2 text-xs text-accent"
+                  role="status"
+                >
+                  {removeSuccess}
+                </p>
+              )}
               {loading ? (
                 <p className="text-sm text-muted">Loading...</p>
               ) : activeTab === 'all' ? (
@@ -228,7 +292,7 @@ export default function Friends() {
                     <thead className="border-b border-line text-[11px] uppercase tracking-wider text-muted">
                       <tr>
                         <th className="px-6 py-4 font-medium">Name</th>
-                        <th className="px-6 py-4 font-medium">Status</th>
+                        <th className="px-6 py-4 font-medium">Friends since</th>
                         <th className="px-6 py-4 text-right font-medium">Actions</th>
                       </tr>
                     </thead>
@@ -239,8 +303,14 @@ export default function Friends() {
                             No friends added yet.
                           </td>
                         </tr>
+                      ) : filteredFriends.length === 0 ? (
+                        <tr>
+                          <td colSpan={3} className="px-6 py-8 text-center text-muted">
+                            No friends match your search.
+                          </td>
+                        </tr>
                       ) : (
-                        friends.map((friend) => (
+                        filteredFriends.map((friend) => (
                           <tr key={friend.id} className="transition hover:bg-field/50">
                             <td className="flex items-center gap-3 px-6 py-4">
                               <div className="flex size-9 items-center justify-center rounded-full bg-accent-soft text-xs font-bold text-accent">
@@ -252,8 +322,9 @@ export default function Friends() {
                               </div>
                             </td>
                             <td className="px-6 py-4">
-                              <span className="inline-block size-2 rounded-full bg-emerald-500 mr-2"></span>
-                              <span className="text-xs text-muted">Online</span>
+                              <span className="text-xs text-muted">
+                                {formatFriendSince(friend.since)}
+                              </span>
                             </td>
                             <td className="px-6 py-4 text-right">
                               <button
@@ -263,6 +334,15 @@ export default function Friends() {
                                 className="rounded-lg border border-line bg-field px-3 py-1.5 text-xs font-medium transition hover:bg-card"
                               >
                                 Message
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveFriend(friend)}
+                                disabled={removingFriendID === friend.id}
+                                aria-label={`Remove @${friend.username}`}
+                                className="ml-2 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-danger transition hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {removingFriendID === friend.id ? 'Removing…' : 'Remove'}
                               </button>
                             </td>
                           </tr>
@@ -374,4 +454,12 @@ export default function Friends() {
       </div>
     </div>
   );
+}
+
+function formatFriendSince(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return 'Date unavailable';
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
 }

@@ -244,3 +244,33 @@ func (h *friendsHandler) getFriends(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"friends": friends})
 }
+
+// DELETE /api/friends/:id
+func (h *friendsHandler) removeFriend(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	friendID, err := uuid.Parse(c.Param("id"))
+	if err != nil || friendID == uuid.Nil || friendID == userID {
+		respondError(c, http.StatusBadRequest, "invalid friend")
+		return
+	}
+
+	userA, userB := sortUUIDs(userID, friendID)
+	result, err := h.db.NewDelete().Model((*Friendship)(nil)).
+		Where("user_a_id = ? AND user_b_id = ? AND status = ?", userA, userB, "accepted").
+		Exec(c.Request.Context())
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove friend")
+		return
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove friend")
+		return
+	}
+	if rowsAffected == 0 {
+		respondError(c, http.StatusNotFound, "friend not found")
+		return
+	}
+
+	c.Status(http.StatusNoContent)
+}

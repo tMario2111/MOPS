@@ -80,6 +80,7 @@ func main() {
 	protected.GET("/friends/requests", friendsHandler.listRequests)
 	protected.PUT("/friends/requests/:id", friendsHandler.respondRequest)
 	protected.GET("/friends", friendsHandler.getFriends)
+	protected.DELETE("/friends/:id", friendsHandler.removeFriend)
 
 	chatsHandler := newChatsHandler(db)
 	protected.GET("/chats", chatsHandler.list)
@@ -110,7 +111,7 @@ func corsMiddleware() gin.HandlerFunc {
 		c.Header("Access-Control-Allow-Origin", allowedOrigin)
 		c.Header("Vary", "Origin")
 		c.Header("Access-Control-Allow-Headers", "Content-Type")
-		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		c.Header("Access-Control-Allow-Credentials", "true")
 		if c.Request.Method == "OPTIONS" {
 			c.AbortWithStatus(204)
