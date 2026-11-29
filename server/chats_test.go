@@ -357,6 +357,40 @@ func TestListMessagesReturnsMessagesInAscendingOrder(t *testing.T) {
 	}
 }
 
+func TestListMessagesAfterCursorPagesForward(t *testing.T) {
+	handler, mock := newSQLMockChatsHandler(t)
+	userID := uuid.New()
+	chatID := uuid.New()
+	createdAt := time.Date(2026, 11, 28, 15, 31, 13, 0, time.UTC)
+	rows := sqlmock.NewRows([]string{
+		"id", "chat_id", "epoch", "sender_id", "type", "ciphertext", "nonce", "signature",
+		"client_timestamp", "server_seq", "created_at",
+	})
+	for sequence := 8; sequence <= 9; sequence++ {
+		rows.AddRow(uuid.New(), chatID, 1, userID, "text", "ciphertext", "nonce", "signature",
+			createdAt, sequence, createdAt)
+	}
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT .* FROM "messages".*server_seq > 7.*ORDER BY "server_seq" ASC`).
+		WillReturnRows(rows)
+
+	recorder := callChatHandler(
+		t, handler.listMessages, http.MethodGet, "/api/chats/"+chatID.String()+"/messages?after=7",
+		chatID.String(), "", userID,
+	)
+	var response struct {
+		Messages []chatMessageResponse `json:"messages"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if recorder.Code != http.StatusOK || len(response.Messages) != 2 ||
+		response.Messages[0].ServerSeq != 8 || response.Messages[1].ServerSeq != 9 {
+		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestListMessagesRejectsInvalidLimitAndCursor(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -365,6 +399,8 @@ func TestListMessagesRejectsInvalidLimitAndCursor(t *testing.T) {
 	}{
 		{name: "limit", query: "?limit=101", wantMessage: "invalid message limit"},
 		{name: "cursor", query: "?before=0", wantMessage: "invalid message cursor"},
+		{name: "after cursor", query: "?after=0", wantMessage: "invalid message cursor"},
+		{name: "both cursors", query: "?before=5&after=1", wantMessage: "invalid message cursor"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -426,6 +462,12 @@ func TestSendMessageStoresCiphertextAndAssignsSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode request: %v", err)
 	}
+	handler.hub = newRealtimeHub()
+	recipient := newRealtimeClient(peerID, "peer-session")
+	sender := newRealtimeClient(userID, "own-session")
+	handler.hub.add(recipient)
+	handler.hub.add(sender)
+
 	recorder := callChatHandler(
 		t, handler.sendMessage, http.MethodPost, "/api/chats/"+chatID.String()+"/messages",
 		chatID.String(), string(body), userID,
@@ -440,5 +482,18 @@ func TestSendMessageStoresCiphertextAndAssignsSequence(t *testing.T) {
 	if response.ID != messageID.String() || response.SenderID != userID.String() ||
 		response.ServerSeq != 5 || response.Ciphertext == "" {
 		t.Fatalf("response = %+v", response)
+	}
+	for _, client := range []*realtimeClient{recipient, sender} {
+		if len(client.events) != 1 {
+			t.Fatalf("queued events = %d, want 1", len(client.events))
+		}
+		var event realtimeMessageEvent
+		if err := json.Unmarshal(<-client.events, &event); err != nil {
+			t.Fatalf("decode event: %v", err)
+		}
+		if event.Type != "message" || event.ChatID != chatID.String() ||
+			event.Message.ID != messageID.String() || event.Message.Ciphertext != response.Ciphertext {
+			t.Fatalf("event = %+v", event)
+		}
 	}
 }

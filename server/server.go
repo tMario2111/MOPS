@@ -50,6 +50,9 @@ func main() {
 		log.Fatal("authentication initialization failed: ", err)
 	}
 
+	hub := newRealtimeHub()
+	auth.hub = hub
+
 	router := gin.New()
 	router.Use(gin.Logger(), gin.Recovery())
 	router.Use(corsMiddleware())
@@ -82,6 +85,8 @@ func main() {
 	protected.GET("/friends", friendsHandler.getFriends)
 
 	chatsHandler := newChatsHandler(db)
+	chatsHandler.hub = hub
+	protected.GET("/ws", serveRealtime(hub, state, clientOrigin()))
 	protected.GET("/chats", chatsHandler.list)
 	protected.POST("/chats/direct", chatsHandler.openDirect)
 	protected.GET("/chats/:id/key", chatsHandler.getEpochKey)
@@ -100,11 +105,15 @@ func main() {
 
 }
 
-func corsMiddleware() gin.HandlerFunc {
-	allowedOrigin := os.Getenv("CLIENT_ORIGIN")
-	if allowedOrigin == "" {
-		allowedOrigin = "http://localhost:5173"
+func clientOrigin() string {
+	if origin := os.Getenv("CLIENT_ORIGIN"); origin != "" {
+		return origin
 	}
+	return "http://localhost:5173"
+}
+
+func corsMiddleware() gin.HandlerFunc {
+	allowedOrigin := clientOrigin()
 
 	return func(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", allowedOrigin)
