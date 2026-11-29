@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -21,7 +22,8 @@ const (
 )
 
 type chatsHandler struct {
-	db *bun.DB
+	db  *bun.DB
+	hub *realtimeHub
 }
 
 type createDirectChatRequest struct {
@@ -335,9 +337,25 @@ func (h *chatsHandler) listMessages(c *gin.Context) {
 	}
 	query := h.db.NewSelect().Model((*Message)(nil)).
 		Where("chat_id = ?", chatID).
-		Order("server_seq DESC").
 		Limit(int64(limit))
-	if before := c.Query("before"); before != "" {
+	before, after := c.Query("before"), c.Query("after")
+	if before != "" && after != "" {
+		respondError(c, http.StatusBadRequest, "invalid message cursor")
+		return
+	}
+	// "after" pages forward from the client's newest message to catch up on what
+	// it missed; otherwise the newest messages are selected.
+	if after != "" {
+		sequence, err := strconv.ParseInt(after, 10, 64)
+		if err != nil || sequence < 1 {
+			respondError(c, http.StatusBadRequest, "invalid message cursor")
+			return
+		}
+		query = query.Where("server_seq > ?", sequence).Order("server_seq ASC")
+	} else {
+		query = query.Order("server_seq DESC")
+	}
+	if before != "" {
 		sequence, err := strconv.ParseInt(before, 10, 64)
 		if err != nil || sequence < 1 {
 			respondError(c, http.StatusBadRequest, "invalid message cursor")
@@ -351,9 +369,12 @@ func (h *chatsHandler) listMessages(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not fetch messages")
 		return
 	}
+	if after == "" {
+		slices.Reverse(messages)
+	}
 	results := make([]chatMessageResponse, 0, len(messages))
-	for index := len(messages) - 1; index >= 0; index-- {
-		results = append(results, messageResponse(messages[index]))
+	for _, message := range messages {
+		results = append(results, messageResponse(message))
 	}
 	c.JSON(http.StatusOK, gin.H{"messages": results})
 }
@@ -456,7 +477,10 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not send message")
 		return
 	}
-	c.JSON(http.StatusCreated, messageResponse(*message))
+	response := messageResponse(*message)
+	// The sender is included so that their other tabs and devices stay in sync.
+	h.hub.publish(realtimeMessageEvent{Type: "message", ChatID: chatID.String(), Message: response}, peerID, userID)
+	c.JSON(http.StatusCreated, response)
 }
 
 func decodeEncryptedMessageRequest(c *gin.Context, input *encryptedMessageInput) error {

@@ -3,6 +3,7 @@ import type { FormEvent, KeyboardEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { Sidebar } from '../components/sidebar';
 import { ApiError, apiRequest } from '../lib/api';
+import { catchUpCursor, mergeConversations, mergeMessages } from '../lib/chat-sync';
 import { clearActivePrivateKeys, getActivePrivateKeys } from '../lib/crypto-session';
 import {
   clearChatKey,
@@ -13,6 +14,7 @@ import {
   wrapChatKey,
   type EncryptedTextMessage,
 } from '../lib/message-crypto';
+import { connectRealtime, type RealtimeMessageEvent } from '../lib/realtime';
 
 interface CurrentUser {
   id: string;
@@ -61,8 +63,12 @@ interface ChatKeyResponse {
   wrapped_key: string;
 }
 
+/** The server's default page size for message history. */
+const MESSAGE_PAGE_SIZE = 50;
+
 interface RenderedMessage {
   id: string;
+  chat_id: string;
   sender_id: string;
   text: string;
   client_timestamp: string;
@@ -119,6 +125,55 @@ async function decryptMessage(
     keyCache
   );
   return decryptTextMessage(message, conversation.id, chatKey, senderSigningKey);
+}
+
+async function renderMessage(
+  message: ChatMessage,
+  conversation: ChatConversationIdentity,
+  user: CurrentUser,
+  accountKeys: AccountPublicKeys,
+  accountPrivateKey: Uint8Array,
+  keyCache: Map<string, Uint8Array>
+): Promise<RenderedMessage> {
+  let text: string;
+  try {
+    text = await decryptMessage(
+      message,
+      conversation,
+      user,
+      accountKeys.signing_public_key,
+      accountKeys.public_key,
+      accountPrivateKey,
+      keyCache
+    );
+  } catch {
+    text = 'Unable to verify or decrypt this message';
+  }
+  return {
+    id: message.id,
+    chat_id: conversation.id,
+    sender_id: message.sender_id,
+    text,
+    client_timestamp: message.client_timestamp,
+    server_seq: message.server_seq,
+  };
+}
+
+/** Updates a conversation's preview and moves it to the top if the message is newer. */
+function withLatestMessage(
+  conversations: ChatConversation[],
+  chatID: string,
+  message: ChatMessage,
+  preview: string
+): ChatConversation[] {
+  const target = conversations.find((conversation) => conversation.id === chatID);
+  if (!target || message.server_seq <= (target.latest_message?.server_seq ?? 0)) {
+    return conversations;
+  }
+  return [
+    { ...target, preview, latest_message: message },
+    ...conversations.filter((conversation) => conversation.id !== chatID),
+  ];
 }
 
 async function loadConversationList(
@@ -207,6 +262,9 @@ export default function Chat() {
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isReconnecting, setIsReconnecting] = useState(false);
+  const conversationsRef = useRef<ChatConversation[]>([]);
+  const messagesRef = useRef<RenderedMessage[]>([]);
   const keyCache = useRef(new Map<string, Uint8Array>());
   const openingFriendID = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -217,6 +275,10 @@ export default function Chat() {
   const selectedConversation = conversations.find(
     (conversation) => conversation.id === (selectedConversationID ?? urlConversationID)
   );
+  const selectedID = selectedConversation?.id;
+  const selectedPeerID = selectedConversation?.peer_id;
+  const selectedPeerSigningKey = selectedConversation?.peer_signing_public_key;
+  const visibleMessages = messages.filter((message) => message.chat_id === selectedID);
   const friendUnavailable =
     !isLoading &&
     friendIDFromURL !== null &&
@@ -300,6 +362,11 @@ export default function Chat() {
   }, [selectedConversation?.id]);
 
   useEffect(() => {
+    conversationsRef.current = conversations;
+    messagesRef.current = messages;
+  }, [conversations, messages]);
+
+  useEffect(() => {
     if (
       isLoading ||
       !friendIDFromURL ||
@@ -369,10 +436,14 @@ export default function Chat() {
   ]);
 
   useEffect(() => {
-    if (!selectedConversation || !user || !accountKeys) {
+    if (!selectedID || !selectedPeerID || !selectedPeerSigningKey || !user || !accountKeys) {
       return;
     }
-    const conversation = selectedConversation;
+    const conversation = {
+      id: selectedID,
+      peer_id: selectedPeerID,
+      peer_signing_public_key: selectedPeerSigningKey,
+    };
     const currentUser = user;
     const ownKeys = accountKeys;
 
@@ -393,37 +464,25 @@ export default function Chat() {
           { method: 'GET' }
         );
         const rendered = await Promise.all(
-          response.messages.map(async (message) => {
-            try {
-              const text = await decryptMessage(
-                message,
-                conversation,
-                currentUser,
-                ownKeys.signing_public_key,
-                ownKeys.public_key,
-                unlockedPrivateKeys.x25519PrivateKey,
-                keyCache.current
-              );
-              return {
-                id: message.id,
-                sender_id: message.sender_id,
-                text,
-                client_timestamp: message.client_timestamp,
-                server_seq: message.server_seq,
-              };
-            } catch {
-              return {
-                id: message.id,
-                sender_id: message.sender_id,
-                text: 'Unable to verify or decrypt this message',
-                client_timestamp: message.client_timestamp,
-                server_seq: message.server_seq,
-              };
-            }
-          })
+          response.messages.map((message) =>
+            renderMessage(
+              message,
+              conversation,
+              currentUser,
+              ownKeys,
+              unlockedPrivateKeys.x25519PrivateKey,
+              keyCache.current
+            )
+          )
         );
         if (active) {
-          setMessages(rendered);
+          // Keep anything delivered live while the history was loading.
+          setMessages((current) =>
+            mergeMessages(
+              current.filter((message) => message.chat_id === conversation.id),
+              rendered
+            )
+          );
         }
       } catch (loadError) {
         if (loadError instanceof ApiError && loadError.status === 401) {
@@ -445,7 +504,128 @@ export default function Chat() {
     return () => {
       active = false;
     };
-  }, [accountKeys, navigate, selectedConversation, user]);
+  }, [accountKeys, navigate, selectedID, selectedPeerID, selectedPeerSigningKey, user]);
+
+  useEffect(() => {
+    if (!user || !accountKeys) {
+      return;
+    }
+    const currentUser = user;
+    const ownKeys = accountKeys;
+    let active = true;
+
+    function leaveToLogin() {
+      clearActivePrivateKeys();
+      void navigate('/login', { replace: true });
+    }
+
+    function handleError(cause: unknown) {
+      if (!active) {
+        return;
+      }
+      if (cause instanceof ApiError && cause.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      setError(cause instanceof Error ? cause.message : 'Could not receive new messages.');
+    }
+
+    async function refreshConversations(privateKey: Uint8Array) {
+      const loaded = await loadConversationList(currentUser, ownKeys, privateKey, keyCache.current);
+      if (active) {
+        setConversations((current) => mergeConversations(current, loaded));
+      }
+      return loaded;
+    }
+
+    // Messages sent while disconnected are already stored on the server, so
+    // catching up is a matter of fetching what is newer than what is shown.
+    async function catchUp() {
+      const privateKeys = getActivePrivateKeys();
+      if (!privateKeys) {
+        return;
+      }
+      const loaded = await refreshConversations(privateKeys.x25519PrivateKey);
+      const conversation = loaded.find((item) => item.id === selectedConversationIDRef.current);
+      if (!conversation) {
+        return;
+      }
+      let cursor = catchUpCursor(
+        messagesRef.current.filter((message) => message.chat_id === conversation.id)
+      );
+      let hasMore = true;
+      while (active && hasMore) {
+        const query = cursor === null ? '' : `?after=${cursor}`;
+        const response = await apiRequest<{ messages: ChatMessage[] }>(
+          `/api/chats/${encodeURIComponent(conversation.id)}/messages${query}`,
+          { method: 'GET' }
+        );
+        const rendered = await Promise.all(
+          response.messages.map((message) =>
+            renderMessage(
+              message,
+              conversation,
+              currentUser,
+              ownKeys,
+              privateKeys.x25519PrivateKey,
+              keyCache.current
+            )
+          )
+        );
+        if (!active || selectedConversationIDRef.current !== conversation.id) {
+          return;
+        }
+        setMessages((current) => mergeMessages(current, rendered));
+        hasMore = cursor !== null && response.messages.length === MESSAGE_PAGE_SIZE;
+        cursor = response.messages.at(-1)?.server_seq ?? cursor;
+      }
+    }
+
+    async function receive({ chat_id: chatID, message }: RealtimeMessageEvent) {
+      const privateKeys = getActivePrivateKeys();
+      if (!privateKeys) {
+        return;
+      }
+      // A friend's first message arrives for a conversation not listed yet.
+      const conversation =
+        conversationsRef.current.find((item) => item.id === chatID) ??
+        (await refreshConversations(privateKeys.x25519PrivateKey)).find(
+          (item) => item.id === chatID
+        );
+      if (!conversation) {
+        return;
+      }
+      const rendered = await renderMessage(
+        message,
+        conversation,
+        currentUser,
+        ownKeys,
+        privateKeys.x25519PrivateKey,
+        keyCache.current
+      );
+      if (!active) {
+        return;
+      }
+      if (selectedConversationIDRef.current === chatID) {
+        setMessages((current) => mergeMessages(current, [rendered]));
+      }
+      setConversations((current) => withLatestMessage(current, chatID, message, rendered.text));
+    }
+
+    const disconnect = connectRealtime({
+      onConnected: () => {
+        setIsReconnecting(false);
+        void catchUp().catch(handleError);
+      },
+      onDisconnected: () => setIsReconnecting(true),
+      onMessage: (event) => void receive(event).catch(handleError),
+      onSessionEnded: leaveToLogin,
+    });
+    return () => {
+      active = false;
+      disconnect();
+    };
+  }, [accountKeys, navigate, user]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -504,28 +684,23 @@ export default function Chat() {
         accountKeys.signing_public_key
       );
       if (selectedConversationIDRef.current === sourceConversationID) {
-        setMessages((current) => [
-          ...current,
-          {
-            id: saved.id,
-            sender_id: saved.sender_id,
-            text: decrypted,
-            client_timestamp: saved.client_timestamp,
-            server_seq: saved.server_seq,
-          },
-        ]);
+        // The live connection may have delivered this message already.
+        setMessages((current) =>
+          mergeMessages(current, [
+            {
+              id: saved.id,
+              chat_id: sourceConversationID,
+              sender_id: saved.sender_id,
+              text: decrypted,
+              client_timestamp: saved.client_timestamp,
+              server_seq: saved.server_seq,
+            },
+          ])
+        );
         setDraft('');
       }
       setConversations((current) =>
-        current.map((conversation) => {
-          if (conversation.id !== sourceConversationID) {
-            return conversation;
-          }
-          const currentSequence = conversation.latest_message?.server_seq ?? 0;
-          return saved.server_seq > currentSequence
-            ? { ...conversation, preview: decrypted, latest_message: saved }
-            : conversation;
-        })
+        withLatestMessage(current, sourceConversationID, saved, decrypted)
       );
     } catch (sendError) {
       if (sendError instanceof ApiError && sendError.status === 401) {
@@ -583,6 +758,11 @@ export default function Chat() {
                 </button>
               </div>
               <p className="mt-1 text-xs text-muted">Your one-to-one conversations</p>
+              {isReconnecting && (
+                <p className="mt-1 text-[11px] text-danger" role="status">
+                  Reconnecting… new messages may be delayed.
+                </p>
+              )}
               <label className="relative mt-4 block">
                 <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-muted">
                   <SearchIcon />
@@ -727,7 +907,7 @@ export default function Chat() {
                 <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-10 sm:py-7">
                   {isLoadingMessages ? (
                     <p className="text-center text-xs text-muted">Loading messages...</p>
-                  ) : messages.length === 0 ? (
+                  ) : visibleMessages.length === 0 ? (
                     <div className="flex h-full flex-col items-center justify-center px-6 text-center">
                       <div className="mb-4 flex size-16 items-center justify-center rounded-2xl border border-line bg-field text-accent">
                         <ShieldIcon />
@@ -740,14 +920,14 @@ export default function Chat() {
                     </div>
                   ) : (
                     <>
-                      {messages[0] && (
+                      {visibleMessages[0] && (
                         <div
                           className="mx-auto mb-5 flex max-w-3xl items-center gap-3"
-                          aria-label={formatMessageDate(messages[0].client_timestamp)}
+                          aria-label={formatMessageDate(visibleMessages[0].client_timestamp)}
                         >
                           <span className="h-px flex-1 bg-line" />
                           <span className="text-[10px] text-muted">
-                            {formatMessageDate(messages[0].client_timestamp)}
+                            {formatMessageDate(visibleMessages[0].client_timestamp)}
                           </span>
                           <span className="h-px flex-1 bg-line" />
                         </div>
@@ -763,9 +943,9 @@ export default function Chat() {
                         className="mx-auto max-w-3xl space-y-2"
                         aria-label="Conversation messages"
                       >
-                        {messages.map((message, index) => {
+                        {visibleMessages.map((message, index) => {
                           const isOutgoing = message.sender_id === user?.id;
-                          const previous = messages[index - 1];
+                          const previous = visibleMessages[index - 1];
                           const startsNewDay =
                             previous !== undefined &&
                             getLocalDateKey(previous.client_timestamp) !==

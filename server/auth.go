@@ -59,6 +59,7 @@ type authHandler struct {
 	opaqueServer      *opaque.Server
 	state             *badgerStore
 	totpEncryptionKey []byte
+	hub               *realtimeHub
 }
 
 func newAuthHandler(db *bun.DB, state *badgerStore) (*authHandler, error) {
@@ -476,6 +477,9 @@ func (h *authHandler) logout(c *gin.Context) {
 			respondError(c, http.StatusInternalServerError, "could not revoke session")
 			return
 		}
+		if userID, ok := c.Get("user_id"); ok {
+			h.hub.endSession(userID.(uuid.UUID), sessionKey(rawToken))
+		}
 	}
 	clearSessionCookie(c)
 	c.Status(http.StatusNoContent)
@@ -487,6 +491,7 @@ func (h *authHandler) logoutAll(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not revoke sessions")
 		return
 	}
+	h.hub.endUser(userID)
 	clearSessionCookie(c)
 	c.Status(http.StatusNoContent)
 }

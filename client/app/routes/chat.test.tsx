@@ -4,6 +4,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../lib/api';
+import type { RealtimeHandlers, RealtimeMessageEvent } from '../lib/realtime';
 import { cleanup, click, render, setInputValue, settle, submit } from '../../test/test-utils';
 import Chat, { meta } from './chat';
 
@@ -24,6 +25,15 @@ const mocks = vi.hoisted(() => ({
   messages: [] as Array<Record<string, unknown>>,
   friends: [] as Array<Record<string, unknown>>,
   failures: new Map<string, unknown>(),
+  realtime: null as RealtimeHandlers | null,
+  disconnect: vi.fn(),
+}));
+
+vi.mock('../lib/realtime', () => ({
+  connectRealtime: (handlers: RealtimeHandlers) => {
+    mocks.realtime = handlers;
+    return mocks.disconnect;
+  },
 }));
 
 vi.mock('../lib/api', async (importOriginal) => {
@@ -143,6 +153,8 @@ describe('Chat', () => {
     mocks.messages = [];
     mocks.friends = [friend];
     mocks.failures.clear();
+    mocks.realtime = null;
+    mocks.disconnect.mockReset();
     mocks.searchParams = '';
     mocks.apiRequest.mockImplementation((path: string) => {
       if (mocks.failures.has(path)) {
@@ -367,6 +379,298 @@ describe('Chat', () => {
     cleanup(root);
     container = undefined;
     expect(mocks.clearChatKey).toHaveBeenCalled();
+  });
+
+  function realtime(): RealtimeHandlers {
+    if (!mocks.realtime) throw new Error('The live connection was not opened');
+    return mocks.realtime;
+  }
+
+  async function deliver(chatID: string, item: ReturnType<typeof message>) {
+    await act(async () => {
+      realtime().onMessage({
+        type: 'message',
+        chat_id: chatID,
+        message: item,
+      } as RealtimeMessageEvent);
+      await Promise.resolve();
+    });
+    await settle();
+  }
+
+  function shownMessages(root: HTMLElement) {
+    return [...root.querySelectorAll('ol[aria-label="Conversation messages"] li p')].map(
+      (item) => item.textContent
+    );
+  }
+
+  it('shows live messages once and disconnects on unmount', async () => {
+    mocks.conversations = [conversation()];
+    mocks.messages = [message('message-1', friend.id, 'First', undefined, 1)];
+    const root = mountChat();
+    await settle();
+
+    const live = message('message-2', friend.id, 'Live hello', undefined, 2);
+    await deliver('chat-1', live);
+    await deliver('chat-1', live);
+
+    expect(shownMessages(root)).toEqual(['First', 'Live hello']);
+    expect(root.querySelector('aside')?.textContent).toContain('Live hello');
+
+    cleanup(root);
+    container = undefined;
+    expect(mocks.disconnect).toHaveBeenCalled();
+  });
+
+  it('updates the list but not the open thread for another conversation', async () => {
+    mocks.conversations = [conversation(), conversation('chat-2', 'friend-2', 'another_friend')];
+    mocks.messages = [message('message-1', friend.id, 'First', undefined, 1)];
+    const root = mountChat();
+    await settle();
+
+    await deliver('chat-2', message('message-9', 'friend-2', 'Elsewhere', undefined, 1));
+
+    expect(shownMessages(root)).toEqual(['First']);
+    expect(root.querySelector('aside li')?.textContent).toContain('Elsewhere');
+  });
+
+  it('adds a conversation when its first message arrives', async () => {
+    const root = mountChat();
+    await settle();
+    const first = message('message-1', friend.id, 'Nice to meet you');
+    mocks.conversations = [conversation('chat-1', friend.id, friend.username, first)];
+
+    await deliver('chat-1', first);
+
+    expect(root.querySelector('aside li')?.textContent).toContain(friend.username);
+    expect(root.querySelector('aside li')?.textContent).toContain('Nice to meet you');
+  });
+
+  it('fetches missed messages after reconnecting', async () => {
+    mocks.conversations = [conversation()];
+    mocks.messages = [message('message-1', friend.id, 'First', undefined, 1)];
+    const root = mountChat();
+    await settle();
+    const fallback = mocks.apiRequest.getMockImplementation()!;
+    mocks.apiRequest.mockImplementation((path: string) =>
+      path.endsWith('/messages?after=1')
+        ? Promise.resolve({ messages: [message('message-2', friend.id, 'Missed', undefined, 2)] })
+        : (fallback(path) as Promise<unknown>)
+    );
+
+    act(() => realtime().onDisconnected());
+    expect(root.querySelector('[role="status"]')?.textContent).toContain('Reconnecting');
+
+    await act(async () => {
+      realtime().onConnected();
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(root.querySelector('[role="status"]')).toBeNull();
+    expect(shownMessages(root)).toEqual(['First', 'Missed']);
+  });
+
+  async function reconnect() {
+    await act(async () => {
+      realtime().onConnected();
+      await Promise.resolve();
+    });
+    await settle();
+  }
+
+  /** Answers the given paths itself and leaves the rest to the default mock. */
+  function respond(responses: Record<string, () => Promise<unknown>>) {
+    const fallback = mocks.apiRequest.getMockImplementation()!;
+    mocks.apiRequest.mockImplementation((path: string) =>
+      path in responses ? responses[path]() : (fallback(path) as Promise<unknown>)
+    );
+  }
+
+  function deferred() {
+    let resolve: (value: unknown) => void = () => undefined;
+    const promise = new Promise((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  const messagesPath = '/api/chats/chat-1/messages';
+
+  it('keeps a live message that arrives while the history is loading', async () => {
+    mocks.conversations = [conversation()];
+    const history = deferred();
+    respond({ [messagesPath]: () => history.promise });
+    const root = mountChat();
+    await settle();
+
+    await deliver('chat-1', message('message-2', friend.id, 'Live', undefined, 2));
+    await act(async () => {
+      history.resolve({ messages: [message('message-1', friend.id, 'Old', undefined, 1)] });
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(shownMessages(root)).toEqual(['Old', 'Live']);
+  });
+
+  it('marks a live message that cannot be decrypted', async () => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    mocks.decryptTextMessage.mockRejectedValueOnce(new Error('bad signature'));
+
+    await deliver('chat-1', message('message-1', friend.id, 'Tampered'));
+
+    expect(shownMessages(root)).toEqual(['Unable to verify or decrypt this message']);
+  });
+
+  it('loads the latest page on reconnect when nothing is shown yet', async () => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    mocks.messages = [message('message-1', friend.id, 'While away')];
+
+    await reconnect();
+
+    expect(shownMessages(root)).toEqual(['While away']);
+  });
+
+  it('pages through everything missed while disconnected', async () => {
+    mocks.conversations = [conversation()];
+    mocks.messages = [message('message-1', friend.id, 'First', undefined, 1)];
+    const root = mountChat();
+    await settle();
+    const fullPage = Array.from({ length: 50 }, (_, index) =>
+      message(`message-${index + 2}`, friend.id, `Missed ${index + 2}`, undefined, index + 2)
+    );
+    respond({
+      [`${messagesPath}?after=1`]: () => Promise.resolve({ messages: fullPage }),
+      [`${messagesPath}?after=51`]: () =>
+        Promise.resolve({ messages: [message('message-52', friend.id, 'Last', undefined, 52)] }),
+    });
+
+    await reconnect();
+    await settle();
+
+    expect(mocks.apiRequest).toHaveBeenCalledWith(`${messagesPath}?after=51`, { method: 'GET' });
+    expect(shownMessages(root)).toHaveLength(52);
+    expect(shownMessages(root).at(-1)).toBe('Last');
+  });
+
+  it('drops missed messages once another conversation is opened', async () => {
+    mocks.conversations = [conversation(), conversation('chat-2', 'friend-2', 'another_friend')];
+    mocks.messages = [message('message-1', friend.id, 'First', undefined, 1)];
+    const root = mountChat();
+    await settle();
+    const missed = deferred();
+    respond({
+      [`${messagesPath}?after=1`]: () => missed.promise,
+      '/api/chats/chat-2/messages': () => Promise.resolve({ messages: [] }),
+    });
+    await reconnect();
+
+    const other = [...root.querySelectorAll<HTMLButtonElement>('aside li button')][1];
+    click(other);
+    await settle();
+    await act(async () => {
+      missed.resolve({ messages: [message('message-2', friend.id, 'Late', undefined, 2)] });
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(root.textContent).not.toContain('Late');
+  });
+
+  it('ignores live activity once the private keys are locked', async () => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    mocks.getActivePrivateKeys.mockReturnValue(null);
+    mocks.apiRequest.mockClear();
+
+    await reconnect();
+    await deliver('chat-1', message('message-1', friend.id, 'Secret'));
+
+    expect(mocks.apiRequest).not.toHaveBeenCalled();
+    expect(root.textContent).not.toContain('Secret');
+  });
+
+  it('ignores a message for a conversation the server does not list', async () => {
+    const root = mountChat();
+    await settle();
+
+    await deliver('chat-unknown', message('message-1', friend.id, 'Stray'));
+
+    expect(root.textContent).not.toContain('Stray');
+  });
+
+  it.each([
+    ['an error message', new Error('sync failed'), 'sync failed'],
+    ['a fallback message', 'unknown', 'Could not receive new messages.'],
+  ])('shows %s when catching up fails', async (_name, failure, expected) => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    respond({
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+      '/api/chats': () => Promise.reject(failure),
+    });
+
+    await reconnect();
+
+    expect(root.textContent).toContain(expected);
+  });
+
+  it('returns to login when catching up is unauthorized', async () => {
+    mountChat();
+    await settle();
+    mocks.failures.set('/api/chats', new ApiError('unauthorized', 401));
+
+    await reconnect();
+
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+    expect(mocks.navigate).toHaveBeenCalledWith('/login', { replace: true });
+  });
+
+  it('ignores results that arrive after the page is closed', async () => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    const list = deferred();
+    const decryption = deferred();
+    respond({ '/api/chats': () => list.promise });
+    mocks.decryptTextMessage.mockReturnValue(decryption.promise);
+    const handlers = realtime();
+    await reconnect();
+    await deliver('chat-1', message('message-1', friend.id, 'Late'));
+
+    cleanup(root);
+    container = undefined;
+    await act(async () => {
+      list.resolve({ conversations: [] });
+      decryption.resolve('Late');
+      await Promise.resolve();
+    });
+    await settle();
+    mocks.failures.set('/api/chats', new ApiError('unauthorized', 401));
+    await act(async () => {
+      handlers.onConnected();
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
+  it('returns to login when the live session ends', async () => {
+    mountChat();
+    await settle();
+
+    act(() => realtime().onSessionEnded());
+
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+    expect(mocks.navigate).toHaveBeenCalledWith('/login', { replace: true });
   });
 
   it('exposes page metadata', () => {

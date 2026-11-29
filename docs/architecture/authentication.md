@@ -325,6 +325,9 @@ POST /api/auth/logout
 POST /api/auth/logout-all
 ```
 
+Both logout endpoints also close the affected WebSocket connections. See
+[Real-time message delivery](realtime.md).
+
 ## OPAQUE server key material
 
 `OPAQUE_SERVER_KEY_MATERIAL` contains persistent server-side OPAQUE key
