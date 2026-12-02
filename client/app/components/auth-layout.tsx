@@ -1,4 +1,5 @@
 import type { InputHTMLAttributes, ReactNode } from 'react';
+import { Link } from 'react-router';
 
 interface IconProps {
   className?: string;
@@ -117,7 +118,15 @@ export function AuthLayout({
         <span className="flex items-center gap-2 sm:gap-4">
           <span>Help center</span>
           <span aria-hidden="true">·</span>
-          <span>Privacy policy</span>
+          {/* A new tab keeps anything typed into the form on this page. */}
+          <Link
+            to="/privacy"
+            target="_blank"
+            rel="noreferrer"
+            className="hover:text-fg hover:underline"
+          >
+            Privacy policy
+          </Link>
         </span>
       </footer>
     </div>

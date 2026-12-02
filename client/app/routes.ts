@@ -8,4 +8,5 @@ export default [
   route('account', 'routes/account.tsx'),
   route('friends', 'routes/friends.tsx'),
   route('chats', 'routes/chat.tsx'),
+  route('privacy', 'routes/privacy.tsx'),
 ] satisfies RouteConfig;

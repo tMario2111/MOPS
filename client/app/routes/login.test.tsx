@@ -229,6 +229,16 @@ describe('Login TOTP flow', () => {
     expect(root.textContent).toContain('opaque failure');
   });
 
+  it('links the footer privacy policy to the privacy summary', () => {
+    const { container: root } = render(<Login />);
+    container = root;
+
+    const link = [...root.querySelectorAll('a')].find(
+      (item) => item.textContent?.trim() === 'Privacy policy'
+    );
+    expect(link?.getAttribute('href')).toBe('/privacy');
+  });
+
   it('exposes page metadata', () => {
     expect(meta()).toEqual([
       { title: 'Log in' },

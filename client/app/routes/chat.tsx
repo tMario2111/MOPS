@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import { useNavigate, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { Sidebar } from '../components/sidebar';
 import { ApiError, apiRequest } from '../lib/api';
 import { catchUpCursor, mergeConversations, mergeMessages } from '../lib/chat-sync';
@@ -935,8 +935,11 @@ export default function Chat() {
                       <div className="mx-auto mb-7 flex max-w-md items-start gap-2.5 rounded-lg border border-line/80 bg-field/60 px-3 py-2.5 text-[11px] leading-5 text-muted">
                         <LockIcon />
                         <span>
-                          Messages are end-to-end encrypted. Only you and{' '}
-                          {selectedConversation.peer_username} can read them.
+                          Messages are end-to-end encrypted, so the server stores only copies it
+                          cannot read.{' '}
+                          <Link to="/privacy" className="text-accent hover:underline">
+                            What the server can see
+                          </Link>
                         </span>
                       </div>
                       <ol
@@ -1045,10 +1048,14 @@ export default function Chat() {
                       </button>
                     </div>
                     <div className="mx-auto mt-2 flex max-w-3xl items-center justify-between gap-3 px-1 text-[9px] text-muted">
-                      <span className="inline-flex items-center gap-1.5">
+                      <Link
+                        to="/privacy"
+                        className="inline-flex items-center gap-1.5 hover:text-fg hover:underline"
+                        aria-label="End-to-end encrypted. What the server can see"
+                      >
                         <LockIcon />
                         End-to-end encrypted
-                      </span>
+                      </Link>
                       <span>Enter to send · Shift + Enter for a new line</span>
                     </div>
                     {error && (

@@ -50,6 +50,9 @@ Chat keys and decrypted account private keys live only in browser memory for
 the authenticated tab. Logging out clears the account keys. A page refresh
 requires signing in again to restore them.
 
+The [in-app privacy summary](../architecture/privacy-summary.md) explains these
+properties, the visible metadata, and the absence of forward secrecy to users.
+
 ## TOTP encryption key
 
 Optional TOTP two-factor authentication stores its secret and recovery-code
