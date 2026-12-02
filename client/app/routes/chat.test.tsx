@@ -27,7 +27,22 @@ const mocks = vi.hoisted(() => ({
   failures: new Map<string, unknown>(),
   realtime: null as RealtimeHandlers | null,
   disconnect: vi.fn(),
+  loadContactKeys: vi.fn(),
+  saveContactKeys: vi.fn(),
+  safetyNumber: vi.fn(),
+  matchesAccountKeys: vi.fn(),
 }));
+
+vi.mock('../lib/contact-keys', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/contact-keys')>();
+  return {
+    ...actual,
+    loadContactKeys: mocks.loadContactKeys,
+    saveContactKeys: mocks.saveContactKeys,
+    safetyNumber: mocks.safetyNumber,
+    matchesAccountKeys: mocks.matchesAccountKeys,
+  };
+});
 
 vi.mock('../lib/realtime', () => ({
   connectRealtime: (handlers: RealtimeHandlers) => {
@@ -64,6 +79,7 @@ vi.mock('react-router', () => ({
   useSearchParams: () => [new URLSearchParams(mocks.searchParams), mocks.setSearchParams],
 }));
 
+const SAFETY_NUMBER = Array.from({ length: 12 }, () => '12345').join(' ');
 const currentUser = { id: 'user-1', username: 'test_user', email: 'test@example.com' };
 const ownKeys = { public_key: 'own-public-key', signing_public_key: 'own-signing-key' };
 const friend = {
@@ -155,6 +171,10 @@ describe('Chat', () => {
     mocks.failures.clear();
     mocks.realtime = null;
     mocks.disconnect.mockReset();
+    mocks.loadContactKeys.mockReset().mockResolvedValue({});
+    mocks.saveContactKeys.mockReset().mockResolvedValue(undefined);
+    mocks.safetyNumber.mockReset().mockResolvedValue(SAFETY_NUMBER);
+    mocks.matchesAccountKeys.mockReset().mockResolvedValue(true);
     mocks.searchParams = '';
     mocks.apiRequest.mockImplementation((path: string) => {
       if (mocks.failures.has(path)) {
@@ -661,6 +681,312 @@ describe('Chat', () => {
     await settle();
 
     expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
+  describe('contact key verification', () => {
+    const otherKeys = { public_key: 'rotated-public-key', signing_public_key: 'rotated-signing' };
+    const accepted = (keys = otherKeys, verified = false) => ({
+      [friend.id]: { ...keys, verified },
+    });
+
+    function composer(root: HTMLElement) {
+      const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+      if (!textarea) throw new Error('Missing message input');
+      return textarea;
+    }
+
+    function dialog() {
+      return document.querySelector('[role="dialog"]');
+    }
+
+    async function openDialog(label: RegExp) {
+      const badge = [...(container?.querySelectorAll('button') ?? [])].find((item) =>
+        label.test(item.getAttribute('aria-label') ?? '')
+      );
+      if (!badge) throw new Error('Missing verification badge');
+      click(badge);
+      await settle();
+    }
+
+    function dialogButton(label: string) {
+      const match = [...(dialog()?.querySelectorAll('button') ?? [])].find(
+        (item) => item.textContent?.trim() === label
+      );
+      if (!match) throw new Error(`Missing dialog button: ${label}`);
+      return match;
+    }
+
+    it('remembers a new contact as not verified', async () => {
+      mocks.conversations = [conversation()];
+      const root = mountChat();
+      await settle();
+
+      expect(root.textContent).toContain('Not verified');
+      expect(mocks.saveContactKeys).toHaveBeenCalledWith(currentUser.id, expect.any(Uint8Array), {
+        [friend.id]: {
+          public_key: friend.public_key,
+          signing_public_key: friend.signing_public_key,
+          verified: false,
+        },
+      });
+      expect(composer(root).disabled).toBe(false);
+    });
+
+    it('shows the safety number and toggles verification', async () => {
+      mocks.conversations = [conversation()];
+      mountChat();
+      await settle();
+
+      await openDialog(/^Not verified/);
+      expect(dialog()?.textContent).toContain(SAFETY_NUMBER);
+      expect(dialog()?.textContent).toContain('is not verified on this device');
+      expect(mocks.safetyNumber).toHaveBeenCalledWith(
+        { id: currentUser.id, keys: ownKeys },
+        {
+          id: friend.id,
+          keys: { public_key: friend.public_key, signing_public_key: friend.signing_public_key },
+        }
+      );
+
+      click(dialogButton('Mark as verified'));
+      await settle();
+      expect(dialog()).toBeNull();
+      expect(container?.textContent).toContain('Verified');
+      expect(mocks.saveContactKeys).toHaveBeenLastCalledWith(
+        currentUser.id,
+        expect.any(Uint8Array),
+        { [friend.id]: expect.objectContaining({ verified: true }) as unknown }
+      );
+
+      await openDialog(/^Verified/);
+      expect(dialog()?.textContent).toContain('You marked friend_user as verified');
+      click(dialogButton('Mark as not verified'));
+      await settle();
+      expect(container?.textContent).toContain('Not verified');
+    });
+
+    it('closes the dialog with the button or Escape', async () => {
+      mocks.conversations = [conversation()];
+      mountChat();
+      await settle();
+
+      await openDialog(/^Not verified/);
+      click(dialogButton('Close'));
+      expect(dialog()).toBeNull();
+
+      await openDialog(/^Not verified/);
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      });
+      expect(dialog()).not.toBeNull();
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      });
+      expect(dialog()).toBeNull();
+    });
+
+    it('says when the safety number cannot be calculated', async () => {
+      mocks.conversations = [conversation()];
+      mocks.safetyNumber.mockRejectedValue(new Error('hash failed'));
+      mountChat();
+      await settle();
+
+      await openDialog(/^Not verified/);
+
+      expect(dialog()?.textContent).toContain('The safety number could not be calculated.');
+      expect(dialogButton('Mark as verified').disabled).toBe(true);
+    });
+
+    it('blocks sending after a key change until the new key is accepted', async () => {
+      mocks.conversations = [conversation()];
+      mocks.loadContactKeys.mockResolvedValue(accepted(otherKeys, true));
+      const root = mountChat();
+      await settle();
+
+      expect(root.textContent).toContain("friend_user's security key has changed.");
+      expect(root.textContent).toContain('Key changed');
+      expect(composer(root).disabled).toBe(true);
+      expect(mocks.saveContactKeys).not.toHaveBeenCalled();
+
+      setMessageValue(composer(root), 'Should not send');
+      await submit(composer(root).form!);
+      expect(mocks.encryptTextMessage).not.toHaveBeenCalled();
+
+      click(button('Accept new key'));
+      await settle();
+
+      expect(root.textContent).not.toContain('security key has changed');
+      expect(root.textContent).toContain('Not verified');
+      expect(composer(root).disabled).toBe(false);
+      expect(mocks.saveContactKeys).toHaveBeenLastCalledWith(
+        currentUser.id,
+        expect.any(Uint8Array),
+        accepted({ public_key: friend.public_key, signing_public_key: friend.signing_public_key })
+      );
+    });
+
+    it('lets a changed key be compared and verified in one step', async () => {
+      mocks.conversations = [conversation()];
+      mocks.loadContactKeys.mockResolvedValue(accepted());
+      const root = mountChat();
+      await settle();
+
+      click(button('Compare safety number'));
+      await settle();
+      expect(dialog()?.textContent).toContain(
+        "friend_user's key changed since you last accepted it."
+      );
+      click(dialogButton('Mark as verified'));
+      await settle();
+
+      expect(root.textContent).toContain('Verified');
+      expect(composer(root).disabled).toBe(false);
+    });
+
+    it('does not open a conversation with a friend whose key changed', async () => {
+      mocks.searchParams = `friend=${friend.id}`;
+      mocks.loadContactKeys.mockResolvedValue(accepted());
+      const root = mountChat();
+      await settle();
+
+      expect(root.textContent).toContain("friend_user's security key has changed.");
+      expect(mocks.apiRequest).not.toHaveBeenCalledWith('/api/chats/direct', expect.anything());
+
+      click(button('Compare safety number'));
+      await settle();
+      expect(dialog()).not.toBeNull();
+      click(dialogButton('Close'));
+
+      click(button('Accept new key'));
+      await settle();
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/chats/direct', expect.anything());
+    });
+
+    it('starts over, with a warning, when saved verifications cannot be read', async () => {
+      const { ContactKeyStoreError } =
+        await vi.importActual<typeof import('../lib/contact-keys')>('../lib/contact-keys');
+      mocks.conversations = [conversation()];
+      mocks.loadContactKeys.mockRejectedValue(new ContactKeyStoreError('unreadable'));
+      const root = mountChat();
+      await settle();
+
+      expect(root.textContent).toContain('Saved contact verifications could not be read.');
+      expect(root.textContent).toContain('Not verified');
+    });
+
+    it('treats any other storage failure as a load error', async () => {
+      mocks.loadContactKeys.mockRejectedValue(new Error('storage exploded'));
+      const root = mountChat();
+      await settle();
+
+      expect(root.textContent).toContain('storage exploded');
+    });
+
+    it('remembers a contact first seen through a live message', async () => {
+      mountChat();
+      await settle();
+      const stranger = {
+        ...conversation('chat-2', 'friend-2', 'another_friend'),
+        current_epoch: 1,
+      };
+      mocks.conversations = [stranger];
+
+      await deliver('chat-2', message('message-1', 'friend-2', 'Hi there'));
+
+      expect(mocks.saveContactKeys).toHaveBeenLastCalledWith(
+        currentUser.id,
+        expect.any(Uint8Array),
+        expect.objectContaining({ 'friend-2': expect.anything() as unknown })
+      );
+    });
+
+    it('does not save once the account keys are locked', async () => {
+      mocks.conversations = [conversation()];
+      mocks.loadContactKeys.mockResolvedValue(accepted());
+      const root = mountChat();
+      await settle();
+      mocks.getActivePrivateKeys.mockReturnValue(null);
+
+      click(button('Accept new key'));
+      await settle();
+
+      expect(root.textContent).toContain('Not verified');
+      expect(mocks.saveContactKeys).not.toHaveBeenCalled();
+    });
+
+    it('handles a missing friend list and closing the page while loading', async () => {
+      mocks.friends = null as unknown as Array<Record<string, unknown>>;
+      let finishLoad: (records: object) => void = () => undefined;
+      mocks.loadContactKeys.mockReturnValue(
+        new Promise((resolve) => {
+          finishLoad = resolve;
+        })
+      );
+      const root = mountChat();
+      await settle();
+
+      cleanup(root);
+      container = undefined;
+      await act(async () => {
+        finishLoad({});
+        await Promise.resolve();
+      });
+
+      expect(mocks.saveContactKeys).not.toHaveBeenCalled();
+    });
+
+    it('ignores a safety number that arrives after the dialog closed', async () => {
+      mocks.conversations = [conversation()];
+      const results: Array<{ resolve: (value: string) => void; reject: (cause: Error) => void }> =
+        [];
+      mocks.safetyNumber.mockImplementation(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            results.push({ resolve, reject });
+          })
+      );
+      mountChat();
+      await settle();
+
+      await openDialog(/^Not verified/);
+      click(dialogButton('Close'));
+      await openDialog(/^Not verified/);
+      click(dialogButton('Close'));
+      await act(async () => {
+        results[0].resolve(SAFETY_NUMBER);
+        results[1].reject(new Error('late failure'));
+        await Promise.resolve();
+      });
+
+      expect(dialog()).toBeNull();
+    });
+
+    it('disables messaging when the server returns keys that are not the account’s', async () => {
+      mocks.conversations = [conversation()];
+      mocks.matchesAccountKeys.mockResolvedValue(false);
+      const root = mountChat();
+      await settle();
+
+      expect(mocks.matchesAccountKeys).toHaveBeenCalledWith(ownKeys, {
+        x25519PrivateKey: expect.any(Uint8Array) as unknown,
+        ed25519PrivateKey: expect.any(Uint8Array) as unknown,
+      });
+      expect(root.textContent).toContain(
+        'The server returned public keys that do not match your account.'
+      );
+      expect(mocks.apiRequest).not.toHaveBeenCalledWith('/api/chats', expect.anything());
+      expect(root.querySelector('[aria-label="Message"]')).toBeNull();
+      expect(mocks.realtime).toBeNull();
+    });
+
+    it('reports when a verification cannot be saved', async () => {
+      mocks.conversations = [conversation()];
+      mocks.saveContactKeys.mockRejectedValue(new Error('quota exceeded'));
+      const root = mountChat();
+      await settle();
+
+      expect(root.textContent).toContain('Could not save contact verification on this device.');
+    });
   });
 
   it('returns to login when the live session ends', async () => {
