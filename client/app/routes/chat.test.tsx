@@ -74,10 +74,19 @@ vi.mock('../components/sidebar', () => ({
   Sidebar: () => null,
 }));
 
-vi.mock('react-router', () => ({
-  useNavigate: () => mocks.navigate,
-  useSearchParams: () => [new URLSearchParams(mocks.searchParams), mocks.setSearchParams],
-}));
+vi.mock('react-router', async () => {
+  const React = await import('react');
+  return {
+    Link: (props: { to: string; children: import('react').ReactNode; 'aria-label'?: string }) =>
+      React.createElement(
+        'a',
+        { href: props.to, 'aria-label': props['aria-label'] },
+        props.children
+      ),
+    useNavigate: () => mocks.navigate,
+    useSearchParams: () => [new URLSearchParams(mocks.searchParams), mocks.setSearchParams],
+  };
+});
 
 const SAFETY_NUMBER = Array.from({ length: 12 }, () => '12345').join(' ');
 const currentUser = { id: 'user-1', username: 'test_user', email: 'test@example.com' };
@@ -997,6 +1006,24 @@ describe('Chat', () => {
 
     expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
     expect(mocks.navigate).toHaveBeenCalledWith('/login', { replace: true });
+  });
+
+  it('links to the privacy summary without overstating who can read messages', async () => {
+    mocks.conversations = [conversation()];
+    mocks.messages = [message('message-1', friend.id, 'Hello')];
+    const root = mountChat();
+    await settle();
+
+    const links = [...root.querySelectorAll('a[href="/privacy"]')];
+    expect(links.map((link) => link.textContent)).toEqual([
+      'What the server can see',
+      'End-to-end encrypted',
+    ]);
+    expect(links[1].getAttribute('aria-label')).toBe(
+      'End-to-end encrypted. What the server can see'
+    );
+    expect(root.textContent).toContain('the server stores only copies it cannot read');
+    expect(root.textContent).not.toContain('can read them');
   });
 
   it('exposes page metadata', () => {

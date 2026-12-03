@@ -201,7 +201,15 @@ export default function Home() {
         <div className="sm:pt-1">
           <CheckboxField id="terms" defaultChecked error={errors.terms}>
             I agree to the <span className="font-medium text-accent">Terms of Service</span> and{' '}
-            <span className="font-medium text-accent">Privacy Policy</span>.
+            <Link
+              to="/privacy"
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium text-accent hover:underline"
+            >
+              Privacy Policy
+            </Link>
+            .
           </CheckboxField>
         </div>
 
