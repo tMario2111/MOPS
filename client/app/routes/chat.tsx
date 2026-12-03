@@ -1,9 +1,26 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
+import {
+  ContactKeyBadge,
+  KeyChangedNotice,
+  SafetyNumberDialog,
+  type VerificationContact,
+} from '../components/contact-verification';
 import { Sidebar } from '../components/sidebar';
 import { ApiError, apiRequest } from '../lib/api';
 import { catchUpCursor, mergeConversations, mergeMessages } from '../lib/chat-sync';
+import {
+  acceptContactKeys,
+  contactKeyStatus,
+  ContactKeyStoreError,
+  loadContactKeys,
+  matchesAccountKeys,
+  rememberNewContacts,
+  saveContactKeys,
+  type ContactKeyRecords,
+  type IdentityKeys,
+} from '../lib/contact-keys';
 import { clearActivePrivateKeys, getActivePrivateKeys } from '../lib/crypto-session';
 import {
   clearChatKey,
@@ -176,6 +193,25 @@ function withLatestMessage(
   ];
 }
 
+function friendContacts(friends: Friend[]): Array<{ id: string; keys: IdentityKeys }> {
+  return friends.map((friend) => ({
+    id: friend.id,
+    keys: { public_key: friend.public_key, signing_public_key: friend.signing_public_key },
+  }));
+}
+
+function conversationContacts(
+  conversations: Array<Omit<ChatConversation, 'preview'>>
+): Array<{ id: string; keys: IdentityKeys }> {
+  return conversations.map((conversation) => ({
+    id: conversation.peer_id,
+    keys: {
+      public_key: conversation.peer_public_key,
+      signing_public_key: conversation.peer_signing_public_key,
+    },
+  }));
+}
+
 async function loadConversationList(
   user: CurrentUser,
   accountKeys: AccountPublicKeys,
@@ -263,6 +299,13 @@ export default function Chat() {
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
+  // Identity keys accepted on this device; null until loaded.
+  const [contactKeys, setContactKeys] = useState<ContactKeyRecords | null>(null);
+  const [verifyingContactID, setVerifyingContactID] = useState<string | null>(null);
+  // Kept apart from `error`, which loading a conversation clears.
+  const [contactKeyWarning, setContactKeyWarning] = useState<string | null>(null);
+  const contactKeysRef = useRef<ContactKeyRecords | null>(null);
+  const userIDRef = useRef<string | null>(null);
   const conversationsRef = useRef<ChatConversation[]>([]);
   const messagesRef = useRef<RenderedMessage[]>([]);
   const keyCache = useRef(new Map<string, Uint8Array>());
@@ -284,11 +327,71 @@ export default function Chat() {
     friendIDFromURL !== null &&
     !friends.some((friend) => friend.id === friendIDFromURL) &&
     !conversations.some((conversation) => conversation.peer_id === friendIDFromURL);
-  const visibleError = error ?? (friendUnavailable ? 'That friend is not available.' : null);
+  const visibleError =
+    error ?? contactKeyWarning ?? (friendUnavailable ? 'That friend is not available.' : null);
+  const contactsByID = new Map<string, VerificationContact>();
+  for (const friend of friends) {
+    contactsByID.set(friend.id, {
+      id: friend.id,
+      username: friend.username,
+      keys: { public_key: friend.public_key, signing_public_key: friend.signing_public_key },
+    });
+  }
+  // A conversation's keys are fetched more recently than the friend list.
+  for (const conversation of conversations) {
+    contactsByID.set(conversation.peer_id, {
+      id: conversation.peer_id,
+      username: conversation.peer_username,
+      keys: {
+        public_key: conversation.peer_public_key,
+        signing_public_key: conversation.peer_signing_public_key,
+      },
+    });
+  }
+  const keyStatusOf = (contact: VerificationContact | undefined) =>
+    contact && contactKeys ? contactKeyStatus(contactKeys, contact.id, contact.keys) : null;
+  const selectedContact = selectedPeerID ? contactsByID.get(selectedPeerID) : undefined;
+  const selectedKeyStatus = keyStatusOf(selectedContact);
+  // Messages may only be sent to keys this device has accepted.
+  const canSendToSelected = selectedKeyStatus === 'verified' || selectedKeyStatus === 'unverified';
+  const pendingFriend =
+    !selectedConversation && friendIDFromURL ? contactsByID.get(friendIDFromURL) : undefined;
+  const pendingFriendKeyStatus = keyStatusOf(pendingFriend);
+  const verifyingContact = verifyingContactID ? contactsByID.get(verifyingContactID) : undefined;
   const filteredConversations = conversations.filter((conversation) =>
     `${conversation.peer_username} ${conversation.preview}`
       .toLowerCase()
       .includes(conversationQuery.trim().toLowerCase())
+  );
+
+  // Saves the accepted keys; the refs let async callbacks use the latest values.
+  const commitContactKeys = useCallback((records: ContactKeyRecords) => {
+    contactKeysRef.current = records;
+    setContactKeys(records);
+    const privateKeys = getActivePrivateKeys();
+    const userID = userIDRef.current;
+    if (!userID || !privateKeys) {
+      return;
+    }
+    saveContactKeys(userID, privateKeys.x25519PrivateKey, records).catch(() => {
+      setContactKeyWarning('Could not save contact verification on this device.');
+    });
+  }, []);
+
+  // Contacts seen for the first time are accepted as not verified, so that a
+  // later change to their keys can be detected.
+  const rememberContacts = useCallback(
+    (contacts: Array<{ id: string; keys: IdentityKeys }>) => {
+      const current = contactKeysRef.current;
+      if (!current) {
+        return;
+      }
+      const next = rememberNewContacts(current, contacts);
+      if (next !== current) {
+        commitContactKeys(next);
+      }
+    },
+    [commitContactKeys]
   );
 
   useEffect(() => {
@@ -310,6 +413,16 @@ export default function Chat() {
         if (!active) {
           return;
         }
+        // Everything below wraps keys to, or verifies signatures with, these
+        // public keys, so they must belong to the unlocked private keys.
+        if (!(await matchesAccountKeys(ownKeys, privateKeys))) {
+          if (active) {
+            setError(
+              'The server returned public keys that do not match your account. Messaging is disabled to keep your conversations safe.'
+            );
+          }
+          return;
+        }
         const loadedConversations = await loadConversationList(
           currentUser,
           ownKeys,
@@ -318,6 +431,31 @@ export default function Chat() {
         );
         if (!active) {
           return;
+        }
+        let acceptedKeys: ContactKeyRecords = {};
+        try {
+          acceptedKeys = await loadContactKeys(currentUser.id, privateKeys.x25519PrivateKey);
+        } catch (storeError) {
+          if (!(storeError instanceof ContactKeyStoreError)) {
+            throw storeError;
+          }
+          setContactKeyWarning(
+            'Saved contact verifications could not be read. Every contact is shown as not verified.'
+          );
+        }
+        if (!active) {
+          return;
+        }
+        userIDRef.current = currentUser.id;
+        const remembered = rememberNewContacts(acceptedKeys, [
+          ...friendContacts(friendsResult.friends || []),
+          ...conversationContacts(loadedConversations),
+        ]);
+        if (remembered === acceptedKeys) {
+          contactKeysRef.current = acceptedKeys;
+          setContactKeys(acceptedKeys);
+        } else {
+          commitContactKeys(remembered);
         }
         setUser(currentUser);
         setAccountKeys(ownKeys);
@@ -345,7 +483,7 @@ export default function Chat() {
     return () => {
       active = false;
     };
-  }, [navigate]);
+  }, [commitContactKeys, navigate]);
 
   useEffect(
     () => () => {
@@ -366,12 +504,20 @@ export default function Chat() {
     messagesRef.current = messages;
   }, [conversations, messages]);
 
+  function setContactVerification(contact: VerificationContact, verified: boolean) {
+    const current = contactKeysRef.current;
+    if (current) {
+      commitContactKeys(acceptContactKeys(current, contact.id, contact.keys, verified));
+    }
+  }
+
   useEffect(() => {
     if (
       isLoading ||
       !friendIDFromURL ||
       !user ||
       !accountKeys ||
+      !contactKeys ||
       openingFriendID.current === friendIDFromURL
     ) {
       return;
@@ -385,6 +531,16 @@ export default function Chat() {
 
     const friend = friends.find((candidate) => candidate.id === friendIDFromURL);
     if (!friend) {
+      return;
+    }
+    // Opening a conversation wraps its key to the friend's public key, so it
+    // waits until that key is accepted.
+    const friendKeys = {
+      public_key: friend.public_key,
+      signing_public_key: friend.signing_public_key,
+    };
+    const friendKeyStatus = contactKeyStatus(contactKeys, friend.id, friendKeys);
+    if (friendKeyStatus !== 'verified' && friendKeyStatus !== 'unverified') {
       return;
     }
 
@@ -408,6 +564,7 @@ export default function Chat() {
           privateKeys.x25519PrivateKey,
           keyCache.current
         );
+        rememberContacts(conversationContacts(refreshed));
         setConversations(refreshed);
         selectedConversationIDRef.current = conversationID;
         setSelectedConversationID(conversationID);
@@ -426,11 +583,13 @@ export default function Chat() {
     })();
   }, [
     accountKeys,
+    contactKeys,
     conversations,
     friends,
     friendIDFromURL,
     isLoading,
     navigate,
+    rememberContacts,
     setSearchParams,
     user,
   ]);
@@ -533,6 +692,7 @@ export default function Chat() {
     async function refreshConversations(privateKey: Uint8Array) {
       const loaded = await loadConversationList(currentUser, ownKeys, privateKey, keyCache.current);
       if (active) {
+        rememberContacts(conversationContacts(loaded));
         setConversations((current) => mergeConversations(current, loaded));
       }
       return loaded;
@@ -625,7 +785,7 @@ export default function Chat() {
       active = false;
       disconnect();
     };
-  }, [accountKeys, navigate, user]);
+  }, [accountKeys, navigate, rememberContacts, user]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -634,7 +794,7 @@ export default function Chat() {
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || !selectedConversation || !user || !accountKeys) {
+    if (!text || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
       return;
     }
     const sourceConversationID = selectedConversation.id;
@@ -878,7 +1038,15 @@ export default function Chat() {
                     <h2 className="truncate text-sm font-semibold">
                       {selectedConversation.peer_username}
                     </h2>
-                    <p className="mt-1 text-xs text-muted">Connected friend</p>
+                    {selectedContact && selectedKeyStatus && (
+                      <div className="mt-1">
+                        <ContactKeyBadge
+                          status={selectedKeyStatus}
+                          username={selectedContact.username}
+                          onClick={() => setVerifyingContactID(selectedContact.id)}
+                        />
+                      </div>
+                    )}
                   </div>
                   <span className="hidden items-center gap-1.5 rounded-full border border-line px-2.5 py-1.5 text-[10px] text-accent sm:inline-flex">
                     <LockIcon />
@@ -1015,6 +1183,15 @@ export default function Chat() {
                 </div>
 
                 <footer className="border-t border-line px-4 py-4 sm:px-7 sm:py-4">
+                  {selectedContact && selectedKeyStatus === 'changed' && (
+                    <div className="mb-3">
+                      <KeyChangedNotice
+                        username={selectedContact.username}
+                        onReview={() => setVerifyingContactID(selectedContact.id)}
+                        onAccept={() => setContactVerification(selectedContact, false)}
+                      />
+                    </div>
+                  )}
                   <form onSubmit={(event) => void sendMessage(event)}>
                     <div className="mx-auto flex max-w-3xl items-center gap-2 rounded-xl border border-line bg-[#101820] p-2">
                       <button
@@ -1033,13 +1210,13 @@ export default function Chat() {
                         value={draft}
                         onChange={(event) => setDraft(event.currentTarget.value)}
                         onKeyDown={handleMessageKeyDown}
-                        disabled={isSending}
+                        disabled={isSending || !canSendToSelected}
                       />
                       <button
                         className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
                         type="submit"
                         aria-label="Send message"
-                        disabled={!draft.trim() || isSending}
+                        disabled={!draft.trim() || isSending || !canSendToSelected}
                       >
                         <SendIcon />
                       </button>
@@ -1059,6 +1236,14 @@ export default function Chat() {
                   </form>
                 </footer>
               </>
+            ) : pendingFriend && pendingFriendKeyStatus === 'changed' ? (
+              <div className="flex flex-1 items-center justify-center p-8">
+                <KeyChangedNotice
+                  username={pendingFriend.username}
+                  onReview={() => setVerifyingContactID(pendingFriend.id)}
+                  onAccept={() => setContactVerification(pendingFriend, false)}
+                />
+              </div>
             ) : (
               <div className="flex flex-1 items-center justify-center p-8 text-center">
                 <div className="max-w-sm">
@@ -1075,6 +1260,19 @@ export default function Chat() {
           </div>
         </section>
       </div>
+      {verifyingContact && user && accountKeys && contactKeys && (
+        <SafetyNumberDialog
+          key={`${verifyingContact.id}:${verifyingContact.keys.public_key}:${verifyingContact.keys.signing_public_key}`}
+          self={{ id: user.id, keys: accountKeys }}
+          contact={verifyingContact}
+          status={contactKeyStatus(contactKeys, verifyingContact.id, verifyingContact.keys)}
+          onSetVerified={(verified) => {
+            setContactVerification(verifyingContact, verified);
+            setVerifyingContactID(null);
+          }}
+          onClose={() => setVerifyingContactID(null)}
+        />
+      )}
     </main>
   );
 }

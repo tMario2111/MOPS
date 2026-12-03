@@ -50,6 +50,60 @@ Chat keys and decrypted account private keys live only in browser memory for
 the authenticated tab. Logging out clears the account keys. A page refresh
 requires signing in again to restore them.
 
+## Contact identity verification
+
+Covers `FR-KEY-10` and `NFR-SEC-08`. The server distributes every user's public
+X25519 and Ed25519 keys, so a server that substituted a contact's keys could
+read the conversation. The client therefore lets users check those keys.
+
+### Safety number
+
+For each of the two users the client hashes the compact JSON array
+`["mops/safety-number/v1", user_id, x25519_public_key, ed25519_public_key]`
+with SHA-256. Each of the first six 5-byte chunks of the hash, read as a
+big-endian integer modulo 100000, gives five digits. The two 30-digit halves
+are sorted and joined, so both users see the same 60 digits, shown in groups
+of five. Users compare the number in person or on a call and can then mark the
+contact as verified.
+
+### Accepted keys and key changes
+
+Each device remembers the keys it accepted for every contact:
+
+- The first time a contact's keys are seen, they are accepted as **not
+  verified** (trust on first use).
+- Marking a contact as verified, or as not verified, updates that record.
+- When the server later returns different keys, the contact is shown as **key
+  changed**. Sending messages and opening a new conversation with that contact
+  are blocked until the user accepts the new keys, either directly or by
+  comparing the new safety number and marking it as verified.
+
+The records live in `localStorage` under `mops/contact-keys/v1/<user_id>`. They
+are encrypted with XChaCha20-Poly1305 under a key derived from the account's
+X25519 private key with keyed BLAKE2b (context `mops/contact-keys/v1`), with the
+user ID as associated data. They can only be read after signing in, and the
+contact list is not visible to someone who only has access to the browser
+profile. Records that cannot be decrypted are discarded with a warning, and
+every contact is then shown as not verified.
+
+### Limitations
+
+- Verification is per device. A new browser, another device, or cleared site
+  data starts again from trust on first use.
+- A key the server substitutes before the first contact is accepted as not
+  verified. Only comparing safety numbers detects it.
+- Received messages are verified against the keys the server currently returns.
+  After a key change they are still shown, under the warning.
+
+### Own account keys
+
+The chat page also checks the account's own public keys returned by
+`GET /api/auth/keys`: the X25519 key must equal the base-point multiplication of
+the unlocked X25519 private key, and the Ed25519 key must equal the public half
+of the unlocked Ed25519 secret key. On a mismatch the page shows an error and
+loads no conversations, because new chat keys would otherwise be wrapped to, and
+the user's own messages verified with, keys the server chose.
+
 ## TOTP encryption key
 
 Optional TOTP two-factor authentication stores its secret and recovery-code
