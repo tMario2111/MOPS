@@ -40,6 +40,10 @@ Table blocks {
   indexes {
     (blocker_id, blocked_id) [unique]
   }
+
+  indexes {
+    (blocker_id, blocked_id) [unique]
+  }
 }
 
 Table chats {

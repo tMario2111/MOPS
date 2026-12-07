@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -44,6 +46,37 @@ func callRemoveFriend(
 	handler.removeFriend(context)
 	context.Writer.WriteHeaderNow()
 	return recorder
+}
+
+func TestSendFriendRequestRejectsBlockedUser(t *testing.T) {
+	handler, mock := newSQLMockFriendsHandler(t)
+	userID := uuid.New()
+	recipientID := uuid.New()
+	userA, userB := sortUUIDs(userID, recipientID)
+	mock.ExpectQuery(`SELECT .* FROM "users"`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(recipientID))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectRollback()
+
+	body, err := json.Marshal(sendFriendRequest{RecipientUsername: "blocked_user"})
+	if err != nil {
+		t.Fatalf("encode request: %v", err)
+	}
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/friends/request", strings.NewReader(string(body)))
+	context.Request.Header.Set("Content-Type", "application/json")
+	context.Set("user_id", userID)
+	handler.sendRequest(context)
+	context.Writer.WriteHeaderNow()
+
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d (%s)", recorder.Code, http.StatusForbidden, recorder.Body.String())
+	}
 }
 
 func TestRemoveFriendDeletesAcceptedFriendship(t *testing.T) {

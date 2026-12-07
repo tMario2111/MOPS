@@ -237,6 +237,8 @@ func TestOpenDirectReturnsExistingConversationIdempotently(t *testing.T) {
 	chatID := uuid.New()
 	createdAt := time.Date(2026, 11, 28, 15, 31, 13, 0, time.UTC)
 	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
 	mock.ExpectQuery(`SELECT .* FROM "friendships".*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "user_a_id", "user_b_id", "status", "initiated_by", "created_at", "responded_at",
@@ -269,6 +271,40 @@ func TestOpenDirectReturnsExistingConversationIdempotently(t *testing.T) {
 	}
 	if response["id"] != chatID.String() || response["created"] != false {
 		t.Fatalf("response = %v, want existing conversation %s", response, chatID)
+	}
+}
+
+func TestOpenDirectRejectsBlockedFriend(t *testing.T) {
+	handler, mock := newSQLMockChatsHandler(t)
+	userID := uuid.New()
+	peerID := uuid.New()
+	userA, userB := sortUUIDs(userID, peerID)
+	createdAt := time.Date(2026, 11, 28, 15, 31, 13, 0, time.UTC)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
+	mock.ExpectQuery(`SELECT .* FROM "friendships".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "user_a_id", "user_b_id", "status", "initiated_by", "created_at", "responded_at",
+		}).AddRow(1, userA, userB, "accepted", userID, createdAt, createdAt))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectRollback()
+
+	body, err := json.Marshal(createDirectChatRequest{PeerID: peerID.String()})
+	if err != nil {
+		t.Fatalf("encode request: %v", err)
+	}
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/chats/direct", strings.NewReader(string(body)))
+	context.Request.Header.Set("Content-Type", "application/json")
+	context.Set("user_id", userID)
+	handler.openDirect(context)
+
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d (%s)", recorder.Code, http.StatusForbidden, recorder.Body.String())
 	}
 }
 
@@ -436,11 +472,13 @@ func TestSendMessageStoresCiphertextAndAssignsSequence(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(peerID))
 	mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members"`).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
 	mock.ExpectQuery(`SELECT count\(\*\) FROM "friendships"`).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT .* FROM "chats".*FOR UPDATE`).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "type", "created_by", "current_epoch", "dm_pair_key", "encrypted_name", "created_at",
@@ -462,6 +500,7 @@ func TestSendMessageStoresCiphertextAndAssignsSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode request: %v", err)
 	}
+
 	handler.hub = newRealtimeHub()
 	recipient := newRealtimeClient(peerID, "peer-session")
 	sender := newRealtimeClient(userID, "own-session")
@@ -495,5 +534,48 @@ func TestSendMessageStoresCiphertextAndAssignsSequence(t *testing.T) {
 			event.Message.ID != messageID.String() || event.Message.Ciphertext != response.Ciphertext {
 			t.Fatalf("event = %+v", event)
 		}
+	}
+}
+
+func TestSendMessageRejectsBlockedFriend(t *testing.T) {
+	handler, mock := newSQLMockChatsHandler(t)
+	userID := uuid.New()
+	peerID := uuid.New()
+	chatID := uuid.New()
+	messageID := uuid.New()
+	userA, userB := sortUUIDs(userID, peerID)
+
+	mock.ExpectQuery(`SELECT "chat_member"\."user_id" FROM "chat_members"`).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(peerID))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "friendships"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectRollback()
+
+	body, err := json.Marshal(encryptedMessageInput{
+		ID:              messageID.String(),
+		Epoch:           1,
+		Type:            "text",
+		Ciphertext:      encodeMessage(make([]byte, 16)),
+		Nonce:           encodeMessage(make([]byte, 24)),
+		Signature:       encodeMessage(make([]byte, 64)),
+		ClientTimestamp: "2026-11-28T15:30:00.123Z",
+	})
+	if err != nil {
+		t.Fatalf("encode request: %v", err)
+	}
+
+	recorder := callChatHandler(
+		t, handler.sendMessage, http.MethodPost, "/api/chats/"+chatID.String()+"/messages",
+		chatID.String(), string(body), userID,
+	)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d (%s)", recorder.Code, http.StatusForbidden, recorder.Body.String())
 	}
 }

@@ -171,6 +171,14 @@ func (h *chatsHandler) openDirect(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := lockUserPair(ctx, tx, userID, peerID); errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusForbidden, "you can only message an accepted friend")
+		return
+	} else if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+
 	var friendship Friendship
 	err = tx.NewSelect().Model(&friendship).
 		Where("user_a_id = ? AND user_b_id = ? AND status = ?", userA, userB, "accepted").
@@ -423,21 +431,40 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 	if !h.requireMember(c, ctx, userID, chatID) {
 		return
 	}
-	if err := h.ensureCanMessage(ctx, userID, peerID); err != nil {
-		if errors.Is(err, errChatInteractionDenied) {
-			respondError(c, http.StatusForbidden, "you can no longer message this friend")
-			return
-		}
-		respondError(c, http.StatusInternalServerError, "could not verify friend")
-		return
-	}
-
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "could not send message")
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := lockUserPair(ctx, tx, userID, peerID); errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusForbidden, "you can no longer message this friend")
+		return
+	} else if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+	userA, userB := sortUUIDs(userID, peerID)
+	friendCount, err := tx.NewSelect().Model((*Friendship)(nil)).
+		Where("user_a_id = ? AND user_b_id = ? AND status = ?", userA, userB, "accepted").
+		Count(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+	blockCount, err := tx.NewSelect().Model((*Block)(nil)).
+		Where("(blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)",
+			userID, peerID, peerID, userID).
+		Count(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+	if friendCount == 0 || blockCount > 0 {
+		respondError(c, http.StatusForbidden, "you can no longer message this friend")
+		return
+	}
 
 	var chat Chat
 	if err := tx.NewSelect().Model(&chat).Where("id = ?", chatID).For("UPDATE").Scan(ctx); err != nil {
