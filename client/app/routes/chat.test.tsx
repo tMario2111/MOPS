@@ -427,6 +427,48 @@ describe('Chat', () => {
     );
   });
 
+  it('disables the composer if the rejected conversation is no longer listed', async () => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+    if (!textarea) throw new Error('Missing message input');
+    setMessageValue(textarea, 'A message');
+    mocks.conversations = [];
+    mocks.failures.set(
+      '/api/chats/chat-1/messages',
+      new ApiError('you can no longer message this friend', 403)
+    );
+
+    await submit(textarea.form!);
+    await settle();
+
+    expect(textarea.disabled).toBe(true);
+    expect(textarea.placeholder).toBe(
+      'You are no longer friends. Send them a friend request to message again.'
+    );
+  });
+
+  it('reports an error if interaction status cannot be refreshed after a rejected send', async () => {
+    mocks.conversations = [conversation()];
+    const root = mountChat();
+    await settle();
+    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+    if (!textarea) throw new Error('Missing message input');
+    setMessageValue(textarea, 'A message');
+    mocks.failures.set(
+      '/api/chats/chat-1/messages',
+      new ApiError('you can no longer message this friend', 403)
+    );
+    mocks.failures.set('/api/chats', new Error('status refresh failed'));
+
+    await submit(textarea.form!);
+    await settle();
+
+    expect(root.textContent).toContain('status refresh failed');
+    expect(textarea.disabled).toBe(false);
+  });
+
   it('shows an error when sending a message fails', async () => {
     mocks.conversations = [conversation()];
     const root = mountChat();

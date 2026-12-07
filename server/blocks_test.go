@@ -135,6 +135,75 @@ func TestBlockUserRollsBackWhenBlockInsertFails(t *testing.T) {
 	}
 }
 
+func TestBlockUserRollsBackWhenFriendshipRemovalFails(t *testing.T) {
+	handler, mock := newSQLMockBlocksHandler(t)
+	userID := uuid.New()
+	targetID := uuid.New()
+	userA, userB := sortUUIDs(userID, targetID)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "users"`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(targetID))
+	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
+	mock.ExpectExec(`INSERT INTO blocks`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`DELETE FROM "friendships"`).WillReturnError(errors.New("database failure"))
+	mock.ExpectRollback()
+
+	recorder := callBlockEndpoint(
+		t, handler.block, http.MethodPost, "/api/users/"+targetID.String()+"/block",
+		userID, targetID.String(),
+	)
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusInternalServerError)
+	}
+}
+
+func TestLockUserPairRejectsMissingAccountsAndDatabaseErrors(t *testing.T) {
+	databaseErr := errors.New("database failure")
+	for _, test := range []struct {
+		name       string
+		rows       *sqlmock.Rows
+		queryError error
+		wantError  error
+	}{
+		{
+			name:      "missing account",
+			rows:      sqlmock.NewRows([]string{"id"}).AddRow(uuid.New()),
+			wantError: sql.ErrNoRows,
+		},
+		{
+			name:       "query error",
+			queryError: databaseErr,
+			wantError:  databaseErr,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler, mock := newSQLMockBlocksHandler(t)
+			userA, userB := uuid.New(), uuid.New()
+			mock.ExpectBegin()
+			query := mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`)
+			if test.queryError != nil {
+				query.WillReturnError(test.queryError)
+			} else {
+				query.WillReturnRows(test.rows)
+			}
+			mock.ExpectRollback()
+
+			tx, err := handler.db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("begin transaction: %v", err)
+			}
+			err = lockUserPair(t.Context(), tx, userA, userB)
+			if !errors.Is(err, test.wantError) {
+				t.Fatalf("lockUserPair error = %v, want %v", err, test.wantError)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatalf("rollback transaction: %v", err)
+			}
+		})
+	}
+}
+
 func TestListBlockedUsers(t *testing.T) {
 	handler, mock := newSQLMockBlocksHandler(t)
 	userID := uuid.New()
@@ -158,6 +227,17 @@ func TestListBlockedUsers(t *testing.T) {
 		response.BlockedUsers[0].Username != "blocked_user" ||
 		!response.BlockedUsers[0].BlockedAt.Equal(blockedAt) {
 		t.Fatalf("blocked users = %+v", response.BlockedUsers)
+	}
+}
+
+func TestListBlockedUsersReturnsServerErrorWhenQueryFails(t *testing.T) {
+	handler, mock := newSQLMockBlocksHandler(t)
+	mock.ExpectQuery(`SELECT u.id, u.username, b.created_at AS blocked_at`).
+		WillReturnError(errors.New("database failure"))
+
+	recorder := callBlockEndpoint(t, handler.list, http.MethodGet, "/api/blocks", uuid.New(), "")
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusInternalServerError)
 	}
 }
 
@@ -221,6 +301,24 @@ func TestEnsureBlockUniqueIndex(t *testing.T) {
 
 	if err := ensureBlockUniqueIndex(t.Context(), db); err != nil {
 		t.Fatalf("ensure block unique index: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("index query was not issued: %v", err)
+	}
+}
+
+func TestEnsureBlockUniqueIndexReturnsDatabaseError(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("create SQL mock: %v", err)
+	}
+	db := bun.NewDB(sqlDB, pgdialect.New())
+	t.Cleanup(func() { _ = db.Close() })
+	mock.ExpectExec(`CREATE UNIQUE INDEX IF NOT EXISTS blocks_blocker_blocked_idx`).
+		WillReturnError(errors.New("database failure"))
+
+	if err := ensureBlockUniqueIndex(t.Context(), db); err == nil {
+		t.Fatal("expected index creation error")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("index query was not issued: %v", err)

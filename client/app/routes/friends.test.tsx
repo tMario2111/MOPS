@@ -318,4 +318,16 @@ describe('Friends', () => {
     expect(root.textContent).toContain('Could not reach server.');
     expect(root.querySelector('[role="alert"]')).not.toBeNull();
   });
+
+  it('clears local keys and redirects when the session expires while unblocking', async () => {
+    const root = await mountFriends();
+    click(button('Blocked users'));
+    mocks.apiRequest.mockRejectedValueOnce(new ApiError('unauthorized', 401));
+    click(button('Unblock'));
+    await settle();
+
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+    expect(mocks.navigate).toHaveBeenCalledWith('/login', { replace: true });
+    expect(root.textContent).toContain('@blocked_user');
+  });
 });

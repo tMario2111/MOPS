@@ -887,15 +887,14 @@ export default function Chat() {
           const refreshed = response.conversations.find(
             (conversation) => conversation.id === sourceConversationID
           );
-          if (refreshed) {
-            setConversations((current) =>
-              current.map((conversation) =>
-                conversation.id === sourceConversationID
-                  ? { ...conversation, interaction_status: refreshed.interaction_status }
-                  : conversation
-              )
-            );
-          }
+          const interactionStatus = refreshed?.interaction_status ?? 'not_friends';
+          setConversations((current) =>
+            current.map((conversation) =>
+              conversation.id === sourceConversationID
+                ? { ...conversation, interaction_status: interactionStatus }
+                : conversation
+            )
+          );
         } catch (refreshError) {
           if (selectedConversationIDRef.current === sourceConversationID) {
             setError(

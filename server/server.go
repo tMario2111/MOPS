@@ -75,9 +75,7 @@ func main() {
 
 	usersHandler := newUsersHandler(db)
 	protected.GET("/users/search", usersHandler.search)
-	protected.POST("/users/:id/block", blocksHandler.block)
-	protected.GET("/blocks", blocksHandler.list)
-	protected.DELETE("/blocks/:id", blocksHandler.unblock)
+	registerBlockRoutes(protected, blocksHandler)
 
 	protected.GET("/auth/me", auth.currentUser)
 	protected.POST("/auth/logout", auth.logout)
@@ -112,6 +110,12 @@ func main() {
 		log.Fatal("HTTP server failed: ", err)
 	}
 
+}
+
+func registerBlockRoutes(router *gin.RouterGroup, handler *blocksHandler) {
+	router.POST("/users/:id/block", handler.block)
+	router.GET("/blocks", handler.list)
+	router.DELETE("/blocks/:id", handler.unblock)
 }
 
 func clientOrigin() string {
