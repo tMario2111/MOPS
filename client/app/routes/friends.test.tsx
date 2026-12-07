@@ -33,11 +33,7 @@ vi.mock('~/components/sidebar', () => ({
 vi.mock('~/components/user-search', async () => {
   const React = await import('react');
   return {
-    UserSearch: ({
-      onBlock,
-    }: {
-      onBlock?: (user: { id: string; username: string }) => void;
-    }) =>
+    UserSearch: ({ onBlock }: { onBlock?: (user: { id: string; username: string }) => void }) =>
       React.createElement(
         'button',
         {

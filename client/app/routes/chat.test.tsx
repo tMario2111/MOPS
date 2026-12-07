@@ -388,10 +388,7 @@ describe('Chat', () => {
   it.each([
     ['blocked_by_you', 'Unblock this user to send a message.'],
     ['blocked_you', 'This user has blocked you.'],
-    [
-      'not_friends',
-      'You are no longer friends. Send them a friend request to message again.',
-    ],
+    ['not_friends', 'You are no longer friends. Send them a friend request to message again.'],
   ])('disables the composer when interaction status is %s', async (status, notice) => {
     mocks.conversations = [{ ...conversation(), interaction_status: status }];
     const root = mountChat();

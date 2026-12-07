@@ -173,7 +173,9 @@ export default function Friends() {
     try {
       await apiRequest(`/api/users/${encodeURIComponent(blockTarget.id)}/block`);
       setFriends((current) => current.filter((friend) => friend.id !== blockTarget.id));
-      setRequests((current) => current.filter((request) => request.from_user_id !== blockTarget.id));
+      setRequests((current) =>
+        current.filter((request) => request.from_user_id !== blockTarget.id)
+      );
       setBlockedUsers((current) =>
         current.some((item) => item.id === blockTarget.id)
           ? current
@@ -320,7 +322,10 @@ export default function Friends() {
                     : 'border-transparent text-muted'
                 }`}
               >
-                Blocked <span className="ml-1.5 rounded-full bg-field px-2 py-0.5 text-xs">{blockedUsers.length}</span>
+                Blocked{' '}
+                <span className="ml-1.5 rounded-full bg-field px-2 py-0.5 text-xs">
+                  {blockedUsers.length}
+                </span>
               </button>
               <button
                 onClick={() => setActiveTab('requests')}
@@ -517,10 +522,7 @@ export default function Friends() {
                   ) : (
                     <ul className="divide-y divide-line rounded-xl border border-line bg-card">
                       {blockedUsers.map((user) => (
-                        <li
-                          key={user.id}
-                          className="flex items-center justify-between gap-4 p-4"
-                        >
+                        <li key={user.id} className="flex items-center justify-between gap-4 p-4">
                           <div>
                             <p className="text-sm font-medium">@{user.username}</p>
                             <p className="text-xs text-muted">
