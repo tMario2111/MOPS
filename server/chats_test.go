@@ -174,14 +174,14 @@ func TestListConversationsReturnsCiphertextOnlyPreview(t *testing.T) {
 	chatID := uuid.New()
 	messageID := uuid.New()
 	createdAt := time.Date(2026, 11, 28, 15, 31, 13, 0, time.UTC)
-	mock.ExpectQuery("SELECT c.id AS chat_id").WillReturnRows(
+	mock.ExpectQuery("WITH viewer AS .*SELECT c.id AS chat_id").WillReturnRows(
 		sqlmock.NewRows([]string{
 			"chat_id", "peer_id", "peer_username", "peer_public_key", "peer_signing_public_key",
-			"current_epoch", "latest_message_id", "latest_epoch", "latest_sender_id", "latest_type",
+			"current_epoch", "interaction_status", "latest_message_id", "latest_epoch", "latest_sender_id", "latest_type",
 			"latest_ciphertext", "latest_nonce", "latest_signature", "latest_client_timestamp",
 			"latest_server_seq",
 		}).AddRow(
-			chatID, peerID, "friend_name", "peer-public-key", "peer-signing-key", 1,
+			chatID, peerID, "friend_name", "peer-public-key", "peer-signing-key", 1, "allowed",
 			messageID, 1, peerID, "text", "encrypted-content", "encrypted-nonce", "signature",
 			createdAt, int64(4),
 		),
@@ -199,7 +199,8 @@ func TestListConversationsReturnsCiphertextOnlyPreview(t *testing.T) {
 	}
 	var response struct {
 		Conversations []struct {
-			LatestMessage map[string]any `json:"latest_message"`
+			InteractionStatus string         `json:"interaction_status"`
+			LatestMessage     map[string]any `json:"latest_message"`
 		} `json:"conversations"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
@@ -207,6 +208,9 @@ func TestListConversationsReturnsCiphertextOnlyPreview(t *testing.T) {
 	}
 	if len(response.Conversations) != 1 {
 		t.Fatalf("conversation count = %d, want 1", len(response.Conversations))
+	}
+	if response.Conversations[0].InteractionStatus != "allowed" {
+		t.Fatalf("interaction status = %q, want allowed", response.Conversations[0].InteractionStatus)
 	}
 	latestMessage := response.Conversations[0].LatestMessage
 	if latestMessage["ciphertext"] != "encrypted-content" {

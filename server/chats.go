@@ -54,6 +54,7 @@ type chatListRow struct {
 	PeerPublicKey        string     `bun:"peer_public_key"`
 	PeerSigningPublicKey string     `bun:"peer_signing_public_key"`
 	CurrentEpoch         int        `bun:"current_epoch"`
+	InteractionStatus    string     `bun:"interaction_status"`
 	LatestMessageID      *uuid.UUID `bun:"latest_message_id"`
 	LatestEpoch          *int       `bun:"latest_epoch"`
 	LatestSenderID       *uuid.UUID `bun:"latest_sender_id"`
@@ -86,18 +87,37 @@ func (h *chatsHandler) list(c *gin.Context) {
 	userID := c.MustGet("user_id").(uuid.UUID)
 	var rows []chatListRow
 	err := h.db.NewRaw(`
+		WITH viewer AS (SELECT ?::uuid AS id)
 		SELECT c.id AS chat_id, other_user.id AS peer_id,
 			other_user.username AS peer_username, other_user.public_key AS peer_public_key,
 			other_user.signing_public_key AS peer_signing_public_key, c.current_epoch,
+			CASE
+				WHEN EXISTS (
+					SELECT 1 FROM blocks
+					WHERE blocker_id = viewer.id AND blocked_id = other_user.id
+				) THEN 'blocked_by_you'
+				WHEN EXISTS (
+					SELECT 1 FROM blocks
+					WHERE blocker_id = other_user.id AND blocked_id = viewer.id
+				) THEN 'blocked_you'
+				WHEN EXISTS (
+					SELECT 1 FROM friendships
+					WHERE user_a_id = LEAST(viewer.id, other_user.id)
+						AND user_b_id = GREATEST(viewer.id, other_user.id)
+						AND status = 'accepted'
+				) THEN 'allowed'
+				ELSE 'not_friends'
+			END AS interaction_status,
 			latest.id AS latest_message_id, latest.epoch AS latest_epoch,
 			latest.sender_id AS latest_sender_id, latest.type AS latest_type,
 			latest.ciphertext AS latest_ciphertext, latest.nonce AS latest_nonce,
 			latest.signature AS latest_signature,
 			latest.client_timestamp AS latest_client_timestamp,
 			latest.server_seq AS latest_server_seq
-		FROM chats AS c
+		FROM viewer
+		JOIN chats AS c ON TRUE
 		JOIN chat_members AS mine
-			ON mine.chat_id = c.id AND mine.user_id = ? AND mine.left_at IS NULL
+			ON mine.chat_id = c.id AND mine.user_id = viewer.id AND mine.left_at IS NULL
 		JOIN chat_members AS other
 			ON other.chat_id = c.id AND other.user_id <> mine.user_id AND other.left_at IS NULL
 		JOIN users AS other_user ON other_user.id = other.user_id
@@ -126,6 +146,7 @@ func (h *chatsHandler) list(c *gin.Context) {
 			"peer_public_key":         row.PeerPublicKey,
 			"peer_signing_public_key": row.PeerSigningPublicKey,
 			"current_epoch":           row.CurrentEpoch,
+			"interaction_status":      row.InteractionStatus,
 		}
 		if row.LatestMessageID != nil {
 			item["latest_message"] = chatMessageResponse{

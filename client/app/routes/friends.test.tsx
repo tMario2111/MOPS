@@ -30,9 +30,24 @@ vi.mock('~/components/sidebar', () => ({
   Sidebar: () => null,
 }));
 
-vi.mock('~/components/user-search', () => ({
-  UserSearch: () => null,
-}));
+vi.mock('~/components/user-search', async () => {
+  const React = await import('react');
+  return {
+    UserSearch: ({
+      onBlock,
+    }: {
+      onBlock?: (user: { id: string; username: string }) => void;
+    }) =>
+      React.createElement(
+        'button',
+        {
+          type: 'button',
+          onClick: () => onBlock?.({ id: 'search-user', username: 'search_user' }),
+        },
+        'Block search_user'
+      ),
+  };
+});
 
 vi.mock('react-router', () => ({
   useNavigate: () => mocks.navigate,
@@ -212,6 +227,48 @@ describe('Friends', () => {
     expect(root.textContent).toContain('@maya_chen was blocked.');
   });
 
+  it('opens the block confirmation for a user selected from search', async () => {
+    const root = await mountFriends();
+    click(button('Blocked users'));
+    click(button('Block search_user'));
+
+    expect(root.querySelector('[role="dialog"]')?.textContent).toContain('Block @search_user?');
+    expect(mocks.apiRequest).not.toHaveBeenCalledWith(
+      '/api/users/search-user/block',
+      expect.anything()
+    );
+  });
+
+  it('does not duplicate a user already in the blocked list', async () => {
+    const alreadyBlockedFriend = {
+      id: friends[0].id,
+      username: friends[0].username,
+      blocked_at: '2026-10-27T12:00:00.000Z',
+    };
+    mocks.apiRequest.mockImplementation((path: string) => {
+      if (path === '/api/auth/me') {
+        return Promise.resolve({ id: 'user-1', username: 'test_user', email: 'test@example.com' });
+      }
+      if (path === '/api/friends') return Promise.resolve({ friends });
+      if (path === '/api/friends/requests') return Promise.resolve({ requests: [] });
+      if (path === '/api/blocks') {
+        return Promise.resolve({ blocked_users: [...blockedUsers, alreadyBlockedFriend] });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const root = await mountFriends();
+    click(button('Block @maya_chen'));
+    click(button('Block user'));
+    await settle();
+    click(button('Blocked users'));
+
+    const matchingRows = [...(root.querySelectorAll('li') ?? [])].filter((row) =>
+      row.textContent?.includes('@maya_chen')
+    );
+    expect(matchingRows).toHaveLength(1);
+  });
+
   it('lists and unblocks users without restoring friendship', async () => {
     const root = await mountFriends();
     click(button('Blocked users'));
@@ -240,5 +297,29 @@ describe('Friends', () => {
     expect(root.querySelector('[role="dialog"]')).not.toBeNull();
     expect(root.querySelector('[role="alert"]')?.textContent).toContain('Could not reach server.');
     expect(root.textContent).toContain('maya_chen');
+  });
+
+  it('clears local keys and redirects when the session expires while blocking', async () => {
+    const root = await mountFriends();
+    click(button('Block @maya_chen'));
+    mocks.apiRequest.mockRejectedValueOnce(new ApiError('unauthorized', 401));
+    click(button('Block user'));
+    await settle();
+
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalled();
+    expect(mocks.navigate).toHaveBeenCalledWith('/login', { replace: true });
+    expect(root.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it('keeps a blocked user listed when unblocking fails', async () => {
+    const root = await mountFriends();
+    click(button('Blocked users'));
+    mocks.apiRequest.mockRejectedValueOnce(new Error('Could not reach server.'));
+    click(button('Unblock'));
+    await settle();
+
+    expect(root.textContent).toContain('@blocked_user');
+    expect(root.textContent).toContain('Could not reach server.');
+    expect(root.querySelector('[role="alert"]')).not.toBeNull();
   });
 });
