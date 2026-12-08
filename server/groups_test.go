@@ -462,6 +462,22 @@ func TestDirectEndpointsRefuseGroupChats(t *testing.T) {
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, response = %s", recorder.Code, recorder.Body.String())
 	}
+
+	// Image attachments are only uploaded to and served from direct chats.
+	for name, handle := range map[string]gin.HandlerFunc{
+		"upload":   handler.uploadEncryptedImage,
+		"download": handler.downloadEncryptedAttachment,
+	} {
+		mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members" .*JOIN chats AS direct_chat .*'direct'`).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+		recorder = callChatHandler(
+			t, handle, http.MethodPost, "/api/chats/"+chatID.String()+"/attachments",
+			chatID.String(), "", userID,
+		)
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("%s: status = %d, response = %s", name, recorder.Code, recorder.Body.String())
+		}
+	}
 }
 
 func TestGetGroupListsMembersAndFormerMembers(t *testing.T) {
