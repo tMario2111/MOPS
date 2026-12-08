@@ -108,6 +108,8 @@ func main() {
 	protected.GET("/chats/:id/key", chatsHandler.getEpochKey)
 	protected.GET("/chats/:id/messages", chatsHandler.listMessages)
 	protected.POST("/chats/:id/messages", chatsHandler.sendMessage)
+	protected.POST("/chats/:id/attachments", chatsHandler.uploadEncryptedImage)
+	protected.GET("/chats/:id/attachments/:blobId",chatsHandler.downloadEncryptedAttachment)
 
 	groupsHandler := newGroupsHandler(db, hub)
 	registerGroupRoutes(protected, groupsHandler)

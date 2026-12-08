@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -115,15 +118,19 @@ func TestValidateEncryptedMessage(t *testing.T) {
 		Signature:       encodeMessage(make([]byte, 64)),
 		ClientTimestamp: "2026-11-28T15:31:13.123Z",
 	}
-	if err := validateEncryptedMessage(valid); err != nil {
-		t.Fatalf("valid encrypted message rejected: %v", err)
+	for _, messageType := range []string{"text", "image"} {
+		message := valid
+		message.Type = messageType
+		if err := validateEncryptedMessage(message); err != nil {
+			t.Errorf("valid %q message rejected: %v", messageType, err)
+		}
 	}
 
 	tests := []struct {
 		name   string
 		change func(*encryptedMessageInput)
 	}{
-		{name: "unknown type", change: func(message *encryptedMessageInput) { message.Type = "image" }},
+		{name: "unknown type", change: func(message *encryptedMessageInput) { message.Type = "video" }},
 		{name: "missing ciphertext", change: func(message *encryptedMessageInput) { message.Ciphertext = "" }},
 		{name: "invalid nonce size", change: func(message *encryptedMessageInput) { message.Nonce = encodeMessage([]byte{1}) }},
 		{name: "invalid signature size", change: func(message *encryptedMessageInput) { message.Signature = encodeMessage([]byte{1}) }},
@@ -547,81 +554,86 @@ func TestListMessagesRejectsInvalidLimitAndCursor(t *testing.T) {
 }
 
 func TestSendMessageStoresCiphertextAndAssignsSequence(t *testing.T) {
-	handler, mock := newSQLMockChatsHandler(t)
-	userID := uuid.New()
-	peerID := uuid.New()
-	chatID := uuid.New()
-	messageID := uuid.New()
-	createdAt := time.Date(2026, 11, 28, 15, 31, 13, 0, time.UTC)
-	userA, userB := sortUUIDs(userID, peerID)
-	timestamp := "2026-11-28T15:30:00.123Z"
+	for _, messageType := range []string{"text", "image"} {
+		t.Run(messageType, func(t *testing.T) {
+			handler, mock := newSQLMockChatsHandler(t)
+			userID := uuid.New()
+			peerID := uuid.New()
+			chatID := uuid.New()
+			messageID := uuid.New()
+			createdAt := time.Date(2026, 11, 28, 15, 31, 13, 0, time.UTC)
+			userA, userB := sortUUIDs(userID, peerID)
+			timestamp := "2026-11-28T15:30:00.123Z"
+			ciphertext := encodeMessage(bytes.Repeat([]byte{0x42}, 32))
 
-	mock.ExpectQuery(`SELECT "chat_member"\."user_id" FROM "chat_members"`).
-		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(peerID))
-	mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members"`).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
-	mock.ExpectQuery(`SELECT count\(\*\) FROM "friendships"`).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-	mock.ExpectQuery(`SELECT .* FROM "chats".*FOR UPDATE`).
-		WillReturnRows(sqlmock.NewRows([]string{
-			"id", "type", "created_by", "current_epoch", "dm_pair_key", "encrypted_name", "created_at",
-		}).AddRow(chatID, "direct", userID, 1, userA.String()+":"+userB.String(), nil, createdAt))
-	mock.ExpectQuery(`SELECT COALESCE\(MAX\(server_seq\), 0\) FROM "messages"`).
-		WillReturnRows(sqlmock.NewRows([]string{"coalesce"}).AddRow(int64(4)))
-	mock.ExpectExec(`INSERT INTO "messages"`).WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectCommit()
+			mock.ExpectQuery(`SELECT "chat_member"\."user_id" FROM "chat_members"`).
+				WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(peerID))
+			mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members"`).
+				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT .* FROM "users".*FOR UPDATE`).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userA).AddRow(userB))
+			mock.ExpectQuery(`SELECT count\(\*\) FROM "friendships"`).
+				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+			mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
+				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+			mock.ExpectQuery(`SELECT .* FROM "chats".*FOR UPDATE`).
+				WillReturnRows(sqlmock.NewRows([]string{
+					"id", "type", "created_by", "current_epoch", "dm_pair_key", "encrypted_name", "created_at",
+				}).AddRow(chatID, "direct", userID, 1, userA.String()+":"+userB.String(), nil, createdAt))
+			mock.ExpectQuery(`SELECT COALESCE\(MAX\(server_seq\), 0\) FROM "messages"`).
+				WillReturnRows(sqlmock.NewRows([]string{"coalesce"}).AddRow(int64(4)))
+			mock.ExpectExec(`INSERT INTO "messages"`).WillReturnResult(sqlmock.NewResult(1, 1))
+			mock.ExpectCommit()
 
-	body, err := json.Marshal(encryptedMessageInput{
-		ID:              messageID.String(),
-		Epoch:           1,
-		Type:            "text",
-		Ciphertext:      encodeMessage(make([]byte, 16)),
-		Nonce:           encodeMessage(make([]byte, 24)),
-		Signature:       encodeMessage(make([]byte, 64)),
-		ClientTimestamp: timestamp,
-	})
-	if err != nil {
-		t.Fatalf("encode request: %v", err)
-	}
+			body, err := json.Marshal(encryptedMessageInput{
+				ID:              messageID.String(),
+				Epoch:           1,
+				Type:            messageType,
+				Ciphertext:      ciphertext,
+				Nonce:           encodeMessage(make([]byte, 24)),
+				Signature:       encodeMessage(make([]byte, 64)),
+				ClientTimestamp: timestamp,
+			})
+			if err != nil {
+				t.Fatalf("encode request: %v", err)
+			}
+			handler.hub = newRealtimeHub()
+			recipient := newRealtimeClient(peerID, "peer-session")
+			sender := newRealtimeClient(userID, "own-session")
+			handler.hub.add(recipient)
+			handler.hub.add(sender)
 
-	handler.hub = newRealtimeHub()
-	recipient := newRealtimeClient(peerID, "peer-session")
-	sender := newRealtimeClient(userID, "own-session")
-	handler.hub.add(recipient)
-	handler.hub.add(sender)
-
-	recorder := callChatHandler(
-		t, handler.sendMessage, http.MethodPost, "/api/chats/"+chatID.String()+"/messages",
-		chatID.String(), string(body), userID,
-	)
-	if recorder.Code != http.StatusCreated {
-		t.Fatalf("status = %d, response = %s", recorder.Code, recorder.Body.String())
-	}
-	var response chatMessageResponse
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if response.ID != messageID.String() || response.SenderID != userID.String() ||
-		response.ServerSeq != 5 || response.Ciphertext == "" {
-		t.Fatalf("response = %+v", response)
-	}
-	for _, client := range []*realtimeClient{recipient, sender} {
-		if len(client.events) != 1 {
-			t.Fatalf("queued events = %d, want 1", len(client.events))
-		}
-		var event realtimeMessageEvent
-		if err := json.Unmarshal(<-client.events, &event); err != nil {
-			t.Fatalf("decode event: %v", err)
-		}
-		if event.Type != "message" || event.ChatID != chatID.String() ||
-			event.Message.ID != messageID.String() || event.Message.Ciphertext != response.Ciphertext {
-			t.Fatalf("event = %+v", event)
-		}
+			recorder := callChatHandler(
+				t, handler.sendMessage, http.MethodPost, "/api/chats/"+chatID.String()+"/messages",
+				chatID.String(), string(body), userID,
+			)
+			if recorder.Code != http.StatusCreated {
+				t.Fatalf("status = %d, response = %s", recorder.Code, recorder.Body.String())
+			}
+			var response chatMessageResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if response.ID != messageID.String() || response.SenderID != userID.String() ||
+				response.ServerSeq != 5 || response.Type != messageType || response.Ciphertext != ciphertext {
+				t.Fatalf("response = %+v", response)
+			}
+			for _, client := range []*realtimeClient{recipient, sender} {
+				if len(client.events) != 1 {
+					t.Fatalf("queued events = %d, want 1", len(client.events))
+				}
+				var event realtimeMessageEvent
+				if err := json.Unmarshal(<-client.events, &event); err != nil {
+					t.Fatalf("decode event: %v", err)
+				}
+				if event.Type != "message" || event.ChatID != chatID.String() ||
+					event.Message.ID != messageID.String() || event.Message.Type != messageType ||
+					event.Message.Ciphertext != ciphertext {
+					t.Fatalf("event = %+v", event)
+				}
+			}
+		})
 	}
 }
 
@@ -708,5 +720,239 @@ func TestSendMessageRejectsRemovedFriendship(t *testing.T) {
 	)
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want %d (%s)", recorder.Code, http.StatusForbidden, recorder.Body.String())
+	}
+}
+
+func newAttachmentTestRouter(handler *chatsHandler) *gin.Engine {
+	router := gin.New()
+	protected := router.Group("/api")
+	protected.Use(func(c *gin.Context) {
+		userID, err := uuid.Parse(c.GetHeader("X-Test-User"))
+		if err != nil {
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+		c.Set("user_id", userID)
+		c.Next()
+	})
+	protected.POST("/chats/:id/attachments", handler.uploadEncryptedImage)
+	protected.GET("/chats/:id/attachments/:blobId", handler.downloadEncryptedAttachment)
+	return router
+}
+
+func serveAttachmentTestRequest(router *gin.Engine, req *http.Request, userID uuid.UUID) *httptest.ResponseRecorder {
+	req.Header.Set("X-Test-User", userID.String())
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	return recorder
+}
+
+func expectAttachmentMembership(mock sqlmock.Sqlmock, count int) {
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(count))
+}
+
+func expectAttachmentUploadAccess(mock sqlmock.Sqlmock, peerID uuid.UUID, blockCount int) {
+	expectAttachmentMembership(mock, 1)
+	mock.ExpectQuery(`SELECT "chat_member"\."user_id" FROM "chat_members"`).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(peerID))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "friendships"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(blockCount))
+}
+
+func TestEncryptedBlobPath(t *testing.T) {
+	handler := &chatsHandler{attachmentDir: t.TempDir()}
+	chatID := uuid.New()
+	blobID := uuid.NewString()
+
+	path, valid := handler.encryptedBlobPath(chatID, blobID)
+	want := filepath.Join(handler.attachmentDir, chatID.String(), blobID+".bin")
+	if !valid || path != want {
+		t.Fatalf("encryptedBlobPath() = %q, %t; want %q, true", path, valid, want)
+	}
+
+	tests := []struct {
+		name   string
+		blobID string
+	}{
+		{name: "empty"},
+		{name: "too short", blobID: blobID[:35]},
+		{name: "too long", blobID: blobID + "a"},
+		{name: "non-hex character", blobID: "z" + blobID[1:]},
+		{name: "forward slash", blobID: "../" + blobID[3:]},
+		{name: "backslash", blobID: `..\` + blobID[3:]},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path, valid := handler.encryptedBlobPath(chatID, test.blobID)
+			if valid || path != "" {
+				t.Fatalf("encryptedBlobPath(%q) = %q, %t; want empty path, false", test.blobID, path, valid)
+			}
+		})
+	}
+}
+
+func TestEncryptedAttachmentRoundTrip(t *testing.T) {
+	handler, mock := newSQLMockChatsHandler(t)
+	handler.attachmentDir = t.TempDir()
+	router := newAttachmentTestRouter(handler)
+	chatID, senderID, receiverID := uuid.New(), uuid.New(), uuid.New()
+	uploadPath := "/api/chats/" + chatID.String() + "/attachments"
+	payload := []byte{0x00, 0xff, 0x80, 0x10, 0x42}
+
+	expectAttachmentUploadAccess(mock, receiverID, 0)
+	req := httptest.NewRequest(http.MethodPost, uploadPath, bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	uploaded := serveAttachmentTestRequest(router, req, senderID)
+	if uploaded.Code != http.StatusCreated {
+		t.Fatalf("upload status = %d, body = %s", uploaded.Code, uploaded.Body)
+	}
+
+	var response struct {
+		BlobURL string `json:"blob_url"`
+	}
+	if err := json.Unmarshal(uploaded.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	blobID, ok := strings.CutPrefix(response.BlobURL, uploadPath+"/")
+	if _, err := uuid.Parse(blobID); !ok || err != nil {
+		t.Fatalf("unexpected blob URL %q", response.BlobURL)
+	}
+
+	storedPath := filepath.Join(handler.attachmentDir, chatID.String(), blobID+".bin")
+	stored, err := os.ReadFile(storedPath)
+	if err != nil {
+		t.Fatalf("read stored attachment: %v", err)
+	}
+	if !bytes.Equal(stored, payload) {
+		t.Fatal("stored attachment differs from uploaded bytes")
+	}
+
+	expectAttachmentMembership(mock, 1)
+	req = httptest.NewRequest(http.MethodGet, response.BlobURL, nil)
+	received := serveAttachmentTestRequest(router, req, receiverID)
+	if received.Code != http.StatusOK {
+		t.Fatalf("receiver status = %d, body = %s", received.Code, received.Body)
+	}
+	if !bytes.Equal(received.Body.Bytes(), payload) {
+		t.Fatal("downloaded attachment differs from uploaded bytes")
+	}
+
+	wantHeaders := map[string]string{
+		"Content-Type":           "application/octet-stream",
+		"Cache-Control":          "private, no-store",
+		"X-Content-Type-Options": "nosniff",
+	}
+	for key, want := range wantHeaders {
+		if got := received.Header().Get(key); got != want {
+			t.Errorf("download header %s = %q, want %q", key, got, want)
+		}
+	}
+
+	expectAttachmentMembership(mock, 0)
+	req = httptest.NewRequest(http.MethodGet, response.BlobURL, nil)
+	denied := serveAttachmentTestRequest(router, req, uuid.New())
+	if denied.Code != http.StatusNotFound || !strings.Contains(denied.Body.String(), "conversation not found") {
+		t.Fatalf("nonmember download status = %d, body = %s", denied.Code, denied.Body)
+	}
+}
+
+func TestUploadEncryptedImageRejectsInvalidRequests(t *testing.T) {
+	tests := []struct {
+		name          string
+		bodySize      int
+		unknownLength bool
+		nonmember     bool
+		blockCount    int
+		wantStatus    int
+	}{
+		{name: "nonmember", bodySize: 1, nonmember: true, wantStatus: http.StatusNotFound},
+		{name: "blocked", bodySize: 1, blockCount: 1, wantStatus: http.StatusForbidden},
+		{name: "empty body", wantStatus: http.StatusBadRequest},
+		{
+			name:       "declared body too large",
+			bodySize:   maxEncryptedImageBlobSize + 1,
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			name:          "body too large without content length",
+			bodySize:      maxEncryptedImageBlobSize + 1,
+			unknownLength: true,
+			wantStatus:    http.StatusRequestEntityTooLarge,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handler, mock := newSQLMockChatsHandler(t)
+			handler.attachmentDir = t.TempDir()
+			router := newAttachmentTestRouter(handler)
+			chatID, senderID, peerID := uuid.New(), uuid.New(), uuid.New()
+			if test.nonmember {
+				expectAttachmentMembership(mock, 0)
+			} else {
+				expectAttachmentUploadAccess(mock, peerID, test.blockCount)
+			}
+
+			path := "/api/chats/" + chatID.String() + "/attachments"
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(make([]byte, test.bodySize)))
+			req.Header.Set("Content-Type", "application/octet-stream")
+			if test.unknownLength {
+				req.ContentLength = -1
+			}
+
+			recorder := serveAttachmentTestRequest(router, req, senderID)
+			if recorder.Code != test.wantStatus {
+				t.Fatalf("upload status = %d, want %d; body = %s", recorder.Code, test.wantStatus, recorder.Body)
+			}
+			entries, err := os.ReadDir(handler.attachmentDir)
+			if err != nil {
+				t.Fatalf("read attachment directory: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("rejected upload created entries: %v", entries)
+			}
+		})
+	}
+}
+
+func TestDownloadEncryptedAttachmentRejectsInvalidRequests(t *testing.T) {
+	tests := []struct {
+		name        string
+		blobID      string
+		wantStatus  int
+		wantMessage string
+	}{
+		{
+			name:        "malformed blob id",
+			blobID:      "invalid",
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "invalid attachment id",
+		},
+		{
+			name:        "missing file",
+			blobID:      uuid.NewString(),
+			wantStatus:  http.StatusNotFound,
+			wantMessage: "attachment not found",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handler, mock := newSQLMockChatsHandler(t)
+			handler.attachmentDir = t.TempDir()
+			router := newAttachmentTestRouter(handler)
+			chatID, userID := uuid.New(), uuid.New()
+			expectAttachmentMembership(mock, 1)
+
+			path := "/api/chats/" + chatID.String() + "/attachments/" + test.blobID
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			recorder := serveAttachmentTestRequest(router, req, userID)
+			if recorder.Code != test.wantStatus || !strings.Contains(recorder.Body.String(), test.wantMessage) {
+				t.Fatalf("download status = %d, want %d; body = %s", recorder.Code, test.wantStatus, recorder.Body)
+			}
+		})
 	}
 }

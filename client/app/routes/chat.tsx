@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent } from 'react';
+import type { FormEvent, KeyboardEvent, ChangeEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import {
   ContactKeyBadge,
@@ -15,7 +15,7 @@ import {
   type GroupMessageListener,
 } from '../components/group-conversation';
 import { Sidebar } from '../components/sidebar';
-import { ApiError, apiRequest } from '../lib/api';
+import { ApiError, apiRequest, getApiBaseUrl } from '../lib/api';
 import { catchUpCursor, mergeConversations, mergeMessages } from '../lib/chat-sync';
 import {
   acceptContactKeys,
@@ -46,7 +46,14 @@ import {
   encryptTextMessage,
   unwrapChatKey,
   wrapChatKey,
+  createSignedImageMessage,
+  encryptImageBytes,
+  decryptImageBytes,
+  decryptImageMetadata,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_LABEL,
   type EncryptedTextMessage,
+  type EncryptedImageMessage,
 } from '../lib/message-crypto';
 import { connectRealtime, type RealtimeMessageEvent } from '../lib/realtime';
 
@@ -68,7 +75,15 @@ interface Friend {
   signing_public_key: string;
 }
 
-interface ChatMessage extends EncryptedTextMessage {
+interface ChatMessage {
+  id: string;
+  epoch: number;
+  sender_id: string;
+  type: 'text' | 'image';
+  ciphertext: string;
+  nonce: string;
+  signature: string;
+  client_timestamp: string;
   server_seq: number;
 }
 
@@ -121,6 +136,10 @@ interface ChatKeyResponse {
   wrapped_key: string;
 }
 
+interface UploadAttachmentResponse {
+  blob_url: string;
+}
+
 /** The server's default page size for message history. */
 const MESSAGE_PAGE_SIZE = 50;
 
@@ -128,7 +147,10 @@ interface RenderedMessage {
   id: string;
   chat_id: string;
   sender_id: string;
+  kind: 'text' | 'image';
   text: string;
+  imageUrl?: string;
+  imageAlt?: string;
   client_timestamp: string;
   server_seq: number;
 }
@@ -158,6 +180,21 @@ async function getChatKey(
   return chatKey;
 }
 
+function resolveSenderSigningKey(
+  senderID: string,
+  conversation: ChatConversationIdentity,
+  user: CurrentUser,
+  ownSigningPublicKey: string
+): string {
+  if (senderID === user.id) {
+    return ownSigningPublicKey;
+  } else if (senderID === conversation.peer_id) {
+    return conversation.peer_signing_public_key;
+  } else {
+    throw new Error('Message sender is not a member of this conversation.');
+  }
+}
+
 async function decryptMessage(
   message: ChatMessage,
   conversation: ChatConversationIdentity,
@@ -167,14 +204,12 @@ async function decryptMessage(
   accountPrivateKey: Uint8Array,
   keyCache: Map<string, Uint8Array>
 ): Promise<string> {
-  let senderSigningKey: string;
-  if (message.sender_id === user.id) {
-    senderSigningKey = ownSigningPublicKey;
-  } else if (message.sender_id === conversation.peer_id) {
-    senderSigningKey = conversation.peer_signing_public_key;
-  } else {
-    throw new Error('Message sender is not a member of this conversation.');
-  }
+  const senderSigningKey = resolveSenderSigningKey(
+    message.sender_id,
+    conversation,
+    user,
+    ownSigningPublicKey
+  );
   const chatKey = await getChatKey(
     conversation.id,
     message.epoch,
@@ -182,8 +217,71 @@ async function decryptMessage(
     accountPrivateKey,
     keyCache
   );
-  return decryptTextMessage(message, conversation.id, chatKey, senderSigningKey);
+  if (message.type === 'image') {
+    await decryptImageMetadata(
+      message as EncryptedImageMessage,
+      conversation.id,
+      chatKey,
+      senderSigningKey
+    );
+    return 'Sent a photo';
+  }
+  return decryptTextMessage(
+    message as EncryptedTextMessage,
+    conversation.id,
+    chatKey,
+    senderSigningKey
+  );
 }
+
+// -----
+async function fetchAndDecryptImageUrl(
+  message: EncryptedImageMessage,
+  conversation: ChatConversationIdentity,
+  user: CurrentUser,
+  accountKeys: AccountPublicKeys,
+  accountPrivateKey: Uint8Array,
+  keyCache: Map<string, Uint8Array>,
+  objectUrls: Map<string, string>
+): Promise<{ url: string; alt: string }> {
+  // const existingUrl = objectUrls.get(message.id);
+  const senderSigningKey = resolveSenderSigningKey(
+    message.sender_id,
+    conversation,
+    user,
+    accountKeys.signing_public_key
+  );
+  const chatKey = await getChatKey(
+    conversation.id,
+    message.epoch,
+    accountKeys.public_key,
+    accountPrivateKey,
+    keyCache
+  );
+  const metadata = await decryptImageMetadata(message, conversation.id, chatKey, senderSigningKey);
+  const response = await fetch(`${getApiBaseUrl()}${metadata.blobUrl}`, {
+    credentials: 'include',
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    throw new Error('Could not download encrypted image.');
+  }
+  const encryptedBlobBytes = new Uint8Array(await response.arrayBuffer());
+  const blob = await decryptImageBytes(
+    encryptedBlobBytes,
+    metadata,
+    message,
+    conversation.id,
+    chatKey
+  );
+  const url = objectUrls.get(message.id) ?? URL.createObjectURL(blob);
+  objectUrls.set(message.id, url);
+  return {
+    url,
+    alt: `Encrypted image from ${message.sender_id === user.id ? 'you' : conversation.peer_id}`,
+  };
+}
+// ---------
 
 async function renderMessage(
   message: ChatMessage,
@@ -191,8 +289,43 @@ async function renderMessage(
   user: CurrentUser,
   accountKeys: AccountPublicKeys,
   accountPrivateKey: Uint8Array,
-  keyCache: Map<string, Uint8Array>
+  keyCache: Map<string, Uint8Array>,
+  objectUrls: Map<string, string>
 ): Promise<RenderedMessage> {
+  if (message.type === 'image') {
+    try {
+      const image = await fetchAndDecryptImageUrl(
+        message as EncryptedImageMessage,
+        conversation,
+        user,
+        accountKeys,
+        accountPrivateKey,
+        keyCache,
+        objectUrls
+      );
+      return {
+        id: message.id,
+        chat_id: conversation.id,
+        sender_id: message.sender_id,
+        kind: 'image',
+        text: 'Sent a photo',
+        imageUrl: image.url,
+        imageAlt: image.alt,
+        client_timestamp: message.client_timestamp,
+        server_seq: message.server_seq,
+      };
+    } catch {
+      return {
+        id: message.id,
+        chat_id: conversation.id,
+        sender_id: message.sender_id,
+        kind: 'text',
+        text: 'Unable to verify or decrypt this image',
+        client_timestamp: message.client_timestamp,
+        server_seq: message.server_seq,
+      };
+    }
+  }
   let text: string;
   try {
     text = await decryptMessage(
@@ -211,6 +344,7 @@ async function renderMessage(
     id: message.id,
     chat_id: conversation.id,
     sender_id: message.sender_id,
+    kind: 'text',
     text,
     client_timestamp: message.client_timestamp,
     server_seq: message.server_seq,
@@ -349,7 +483,10 @@ async function loadConversationList(
               keyCache
             );
           } catch {
-            preview = 'Unable to verify or decrypt this message';
+            preview =
+              conversation.latest_message.type === 'image'
+                ? 'Unable to verify or decrypt this photo'
+                : 'Unable to verify or decrypt this message';
           }
         }
         return { ...conversation, preview };
@@ -477,7 +614,9 @@ export default function Chat() {
   // Unwrapped chat keys by `chatID:epoch`; the panel for groups shares them.
   const [chatKeys] = useState(() => new Map<string, Uint8Array>());
   const keyCache = useRef(chatKeys);
+  const objectUrlsRef = useRef(new Map<string, string>());
   const openingFriendID = useRef<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const selectedConversationIDRef = useRef<string | null>(null);
   const urlConversationID = conversations.find(
@@ -723,6 +862,10 @@ export default function Chat() {
         clearChatKey(chatKey);
       }
       keyCache.current.clear();
+      for (const objectUrl of objectUrlsRef.current.values()) {
+        URL.revokeObjectURL(objectUrl);
+      }
+      objectUrlsRef.current.clear();
     },
     []
   );
@@ -864,7 +1007,8 @@ export default function Chat() {
               currentUser,
               ownKeys,
               unlockedPrivateKeys.x25519PrivateKey,
-              keyCache.current
+              keyCache.current,
+              objectUrlsRef.current
             )
           )
         );
@@ -966,7 +1110,8 @@ export default function Chat() {
               currentUser,
               ownKeys,
               privateKeys.x25519PrivateKey,
-              keyCache.current
+              keyCache.current,
+              objectUrlsRef.current
             )
           )
         );
@@ -1005,7 +1150,8 @@ export default function Chat() {
         currentUser,
         ownKeys,
         privateKeys.x25519PrivateKey,
-        keyCache.current
+        keyCache.current,
+        objectUrlsRef.current
       );
       if (!active) {
         return;
@@ -1123,30 +1269,24 @@ export default function Chat() {
         }
       );
       const decrypted = await decryptTextMessage(
-        saved,
+        saved as EncryptedTextMessage,
         selectedConversation.id,
         chatKey,
         accountKeys.signing_public_key
       );
+      const rendered: RenderedMessage = {
+        id: saved.id,
+        chat_id: sourceConversationID,
+        sender_id: saved.sender_id,
+        kind: 'text',
+        text: decrypted,
+        client_timestamp: saved.client_timestamp,
+        server_seq: saved.server_seq,
+      };
       if (selectedConversationIDRef.current === sourceConversationID) {
-        // The live connection may have delivered this message already.
-        setMessages((current) =>
-          mergeMessages(current, [
-            {
-              id: saved.id,
-              chat_id: sourceConversationID,
-              sender_id: saved.sender_id,
-              text: decrypted,
-              client_timestamp: saved.client_timestamp,
-              server_seq: saved.server_seq,
-            },
-          ])
-        );
         setDraft('');
       }
-      setConversations((current) =>
-        withLatestMessage(current, sourceConversationID, saved, decrypted)
-      );
+      applySentMessage(sourceConversationID, saved, rendered);
     } catch (sendError) {
       if (sendError instanceof ApiError && sendError.status === 401) {
         clearActivePrivateKeys();
@@ -1442,6 +1582,132 @@ export default function Chat() {
       }
     });
   }, [pendingRotation]);
+
+  function applySentMessage(conversationID: string, saved: ChatMessage, rendered: RenderedMessage) {
+    if (selectedConversationIDRef.current === conversationID) {
+      // The live connection may have delivered this message already.
+      setMessages((current) => mergeMessages(current, [rendered]));
+    }
+    setConversations((current) => withLatestMessage(current, conversationID, saved, rendered.text));
+  }
+
+  async function handleImageSelected(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
+      return;
+    }
+    // console.log(file.type);
+    if (!file.type.startsWith('image/')) {
+      setError('Please choose a valid image file.');
+      return;
+    }
+    if (file.size <= 0 || file.size > MAX_IMAGE_BYTES) {
+      setError(`Image size must be ${MAX_IMAGE_LABEL} or smaller.`);
+      return;
+    }
+
+    const sourceConversation = selectedConversation;
+    const sourceConversationID = sourceConversation.id;
+    const sourceEpoch = sourceConversation.current_epoch;
+    const privateKeys = getActivePrivateKeys();
+    if (!privateKeys) {
+      void navigate('/login', { replace: true });
+      return;
+    }
+
+    setIsSending(true);
+    setError(null);
+    try {
+      const messageID = crypto.randomUUID();
+      const chatKey = await getChatKey(
+        sourceConversationID,
+        sourceEpoch,
+        accountKeys.public_key,
+        privateKeys.x25519PrivateKey,
+        keyCache.current
+      );
+      const { encryptedBytes, fileNonce } = await encryptImageBytes(
+        file,
+        sourceConversationID,
+        sourceEpoch,
+        messageID,
+        user.id,
+        chatKey
+      );
+
+      const uploadResponse = await fetch(
+        `${getApiBaseUrl()}/api/chats/${encodeURIComponent(sourceConversationID)}/attachments`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: new Uint8Array(encryptedBytes),
+        }
+      );
+      if (uploadResponse.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      if (!uploadResponse.ok) {
+        const errBody = (await uploadResponse.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(errBody?.error || 'Could not upload encrypted image.');
+      }
+      const { blob_url: blobUrl } = (await uploadResponse.json()) as UploadAttachmentResponse;
+
+      const signedEnvelope = await createSignedImageMessage({
+        messageId: messageID,
+        chatId: sourceConversationID,
+        epoch: sourceEpoch,
+        senderId: user.id,
+        blobUrl,
+        mimeType: file.type,
+        fileNonce,
+        chatKey,
+        signingPrivateKey: privateKeys.ed25519PrivateKey,
+      });
+
+      const saved = await apiRequest<ChatMessage>(
+        `/api/chats/${encodeURIComponent(sourceConversationID)}/messages`,
+        {
+          body: {
+            id: signedEnvelope.id,
+            epoch: signedEnvelope.epoch,
+            type: signedEnvelope.type,
+            ciphertext: signedEnvelope.ciphertext,
+            nonce: signedEnvelope.nonce,
+            signature: signedEnvelope.signature,
+            client_timestamp: signedEnvelope.client_timestamp,
+          },
+        }
+      );
+
+      const rendered = await renderMessage(
+        saved,
+        sourceConversation,
+        user,
+        accountKeys,
+        privateKeys.x25519PrivateKey,
+        keyCache.current,
+        objectUrlsRef.current
+      );
+      applySentMessage(sourceConversationID, saved, rendered);
+    } catch (uploadErr) {
+      if (uploadErr instanceof ApiError && uploadErr.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      if (selectedConversationIDRef.current === sourceConversationID) {
+        setError(uploadErr instanceof Error ? uploadErr.message : 'Could not send image.');
+      }
+    } finally {
+      setIsSending(false);
+    }
+  }
 
   function handleMessageKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -1750,6 +2016,14 @@ export default function Chat() {
                             startsNewDay ||
                             previous.sender_id !== message.sender_id;
                           const showAvatar = !isOutgoing && startsNewGroup;
+                          const bubbleStyle = isOutgoing
+                            ? `bg-[#214e49] text-[#e0f3ed] ${
+                                startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
+                              }`
+                            : `bg-[#1d2a36] text-fg ${
+                                startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
+                              }`;
+
                           return (
                             <li className={`${startsNewDay ? 'pt-4' : ''}`} key={message.id}>
                               {startsNewDay && (
@@ -1782,19 +2056,23 @@ export default function Chat() {
                                     isOutgoing ? 'text-right' : ''
                                   }`}
                                 >
-                                  <p
-                                    className={`rounded-2xl px-4 py-2.5 text-left text-sm leading-6 ${
-                                      isOutgoing
-                                        ? `bg-[#214e49] text-[#e0f3ed] ${
-                                            startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
-                                          }`
-                                        : `bg-[#1d2a36] text-fg ${
-                                            startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
-                                          }`
-                                    }`}
-                                  >
-                                    {message.text}
-                                  </p>
+                                  {message.kind === 'image' && message.imageUrl ? (
+                                    <div
+                                      className={`overflow-hidden rounded-2xl p-1.5 ${bubbleStyle}`}
+                                    >
+                                      <img
+                                        src={message.imageUrl}
+                                        alt={message.imageAlt ?? 'Encrypted image'}
+                                        className="max-h-80 w-auto rounded-xl object-contain"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <p
+                                      className={`rounded-2xl px-4 py-2.5 text-left text-sm leading-6 ${bubbleStyle}`}
+                                    >
+                                      {message.text}
+                                    </p>
+                                  )}
                                   <time className="mt-1 block px-1 text-[9px] text-muted">
                                     {formatMessageTime(message.client_timestamp)}
                                   </time>
@@ -1820,16 +2098,26 @@ export default function Chat() {
                     </div>
                   )}
                   <form onSubmit={(event) => void sendMessage(event)}>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      aria-label={`Attach image (max ${MAX_IMAGE_LABEL})`}
+                      onChange={(event) => void handleImageSelected(event)}
+                    />
                     <div
                       className={`mx-auto flex max-w-3xl items-center gap-2 rounded-xl border border-line p-2 ${
                         canSendToSelected ? 'bg-[#101820]' : 'bg-field opacity-70'
                       }`}
                     >
                       <button
-                        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted opacity-60"
+                        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-field hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
                         type="button"
-                        aria-label="Attachments are not available"
-                        disabled
+                        aria-label={`Attach image (max ${MAX_IMAGE_LABEL})`}
+                        title={`Attach image (max ${MAX_IMAGE_LABEL})`}
+                        disabled={isSending || !canSendToSelected}
+                        onClick={() => fileInputRef.current?.click()}
                       >
                         <PaperclipIcon />
                       </button>
@@ -1852,7 +2140,7 @@ export default function Chat() {
                         <SendIcon />
                       </button>
                     </div>
-                    <div className="mx-auto mt-2 flex max-w-3xl items-center justify-between gap-3 px-1 text-[9px] text-muted">
+                    <div className="mx-auto mt-2 flex max-w-3xl flex-wrap items-center justify-between gap-3 px-1 text-[9px] text-muted">
                       <Link
                         to="/privacy"
                         className="inline-flex items-center gap-1.5 hover:text-fg hover:underline"
@@ -1861,7 +2149,10 @@ export default function Chat() {
                         <LockIcon />
                         End-to-end encrypted
                       </Link>
-                      <span>Enter to send · Shift + Enter for a new line</span>
+                      <span>
+                        Max image size: {MAX_IMAGE_LABEL} · Enter to send · Shift + Enter for a new
+                        line
+                      </span>
                     </div>
                     {error && (
                       <p className="mx-auto mt-2 max-w-3xl text-xs text-danger" role="alert">
