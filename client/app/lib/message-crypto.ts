@@ -1,6 +1,5 @@
 import sodium from 'libsodium-wrappers-sumo';
 
-
 const BASE64_VARIANT = 7;
 const CHAT_KEY_BYTES = 32;
 const MESSAGE_NONCE_BYTES = 24;
@@ -265,11 +264,18 @@ export async function decryptTextMessage(
 
 // ----------------------------------------------------------------------
 
-function verifyMessageSignature(message: EncryptedImageMessage, chatId: string, signingPublicKey: string): void {
+function verifyMessageSignature(
+  message: EncryptedImageMessage,
+  chatId: string,
+  signingPublicKey: string
+): void {
   const signature = decode(message.signature, 'Message signature');
   const publicKey = decode(signingPublicKey, 'Signing public key');
   try {
-    if (signature.length !== SIGNATURE_BYTES || publicKey.length !== sodium.crypto_sign_PUBLICKEYBYTES) {
+    if (
+      signature.length !== SIGNATURE_BYTES ||
+      publicKey.length !== sodium.crypto_sign_PUBLICKEYBYTES
+    ) {
       throw new MessageCryptoError('Message signature is invalid');
     }
     if (!sodium.crypto_sign_verify_detached(signature, signatureData(message, chatId), publicKey)) {
@@ -291,7 +297,7 @@ export async function encryptImageBytes(
   chatKey: Uint8Array
 ): Promise<encryptedImagePayload> {
   await sodium.ready;
-  if (!file.type.startsWith("image/")) {
+  if (!file.type.startsWith('image/')) {
     throw new MessageCryptoError('Selected file must be an image');
   }
   if (file.size <= 0 || file.size > MAX_IMAGE_BYTES) {
@@ -314,7 +320,7 @@ export async function encryptImageBytes(
     );
     return {
       encryptedBytes,
-      fileNonce: encode(fileNonce)
+      fileNonce: encode(fileNonce),
     };
   } catch {
     throw new MessageCryptoError('Could not encrypt image');
@@ -337,8 +343,7 @@ export async function createSignedImageMessage(params: {
   chatKey: Uint8Array;
   signingPrivateKey: Uint8Array;
   clientTimestamp?: string;
-}
-): Promise<EncryptedImageMessage> {
+}): Promise<EncryptedImageMessage> {
   await sodium.ready;
   const {
     messageId,
@@ -350,20 +355,20 @@ export async function createSignedImageMessage(params: {
     fileNonce,
     chatKey,
     signingPrivateKey,
-    clientTimestamp = new Date().toISOString()
+    clientTimestamp = new Date().toISOString(),
   } = params;
-  if(!blobUrl || !mimeType.startsWith('image/')){
+  if (!blobUrl || !mimeType.startsWith('image/')) {
     throw new MessageCryptoError('Image metadata is invalid');
   }
-  if(chatKey.length !== CHAT_KEY_BYTES){
+  if (chatKey.length !== CHAT_KEY_BYTES) {
     throw new MessageCryptoError('Conversation key is invalid');
   }
   if (signingPrivateKey.length !== sodium.crypto_sign_SECRETKEYBYTES) {
     throw new MessageCryptoError('Signing key has an invalid length.');
   }
 
-  const decodedFileNonce = decode(fileNonce,'Image file nonce');
-  if(decodedFileNonce.length !== MESSAGE_NONCE_BYTES){
+  const decodedFileNonce = decode(fileNonce, 'Image file nonce');
+  if (decodedFileNonce.length !== MESSAGE_NONCE_BYTES) {
     sodium.memzero(decodedFileNonce);
     throw new MessageCryptoError('Image file nonce has an invalid length');
   }
@@ -381,7 +386,7 @@ export async function createSignedImageMessage(params: {
     signature: '',
     client_timestamp: clientTimestamp,
   };
-  try{
+  try {
     const metadata = new TextEncoder().encode(
       JSON.stringify({
         blob_url: blobUrl,
@@ -396,14 +401,14 @@ export async function createSignedImageMessage(params: {
       nonce,
       key
     );
-    imgMessage.ciphertext=encode(encryptedMetadata);
+    imgMessage.ciphertext = encode(encryptedMetadata);
     imgMessage.signature = encode(
-      sodium.crypto_sign_detached(signatureData(imgMessage,chatId),signingPrivateKey)
+      sodium.crypto_sign_detached(signatureData(imgMessage, chatId), signingPrivateKey)
     );
     return imgMessage;
-  }catch{
+  } catch {
     throw new MessageCryptoError('Could not encrypt or sign image message');
-  }finally{
+  } finally {
     sodium.memzero(key);
     sodium.memzero(nonce);
   }
@@ -414,9 +419,9 @@ export async function decryptImageMetadata(
   chatId: string,
   chatKey: Uint8Array,
   publicSigningKey: string
-): Promise<DecryptedImageMetadata>{
+): Promise<DecryptedImageMetadata> {
   await sodium.ready;
-  if(message.type !== 'image' || chatKey.length !== CHAT_KEY_BYTES){
+  if (message.type !== 'image' || chatKey.length !== CHAT_KEY_BYTES) {
     throw new MessageCryptoError('Image message or chat key is invalid');
   }
 
@@ -428,11 +433,11 @@ export async function decryptImageMetadata(
   }
 
   const key = await deriveMessageKey(chatKey, message.epoch, message.id, message.sender_id);
-  try{
+  try {
     const plainText = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
       null,
       ciphertext,
-      associatedData(chatId,message.epoch,message.id,message.sender_id),
+      associatedData(chatId, message.epoch, message.id, message.sender_id),
       nonce,
       key
     );
@@ -454,12 +459,12 @@ export async function decryptImageMetadata(
       mimeType: parsed.mime_type,
       fileNonce: parsed.file_nonce,
     };
-  }catch( err){
-    if(err instanceof MessageCryptoError){
+  } catch (err) {
+    if (err instanceof MessageCryptoError) {
       throw err;
     }
     throw new MessageCryptoError('Image metadata encryption failed');
-  }finally{
+  } finally {
     sodium.memzero(key);
     sodium.memzero(nonce);
     sodium.memzero(ciphertext);
@@ -475,9 +480,9 @@ export async function decryptImageBytes(
   message: Pick<EncryptedImageMessage, 'id' | 'epoch' | 'sender_id'>,
   chatId: string,
   chatKey: Uint8Array
-): Promise<Blob>{
+): Promise<Blob> {
   await sodium.ready;
-  if(chatKey.length !== CHAT_KEY_BYTES){
+  if (chatKey.length !== CHAT_KEY_BYTES) {
     throw new MessageCryptoError('Conversation key is invalid');
   }
   const fileNonce = decode(metadata.fileNonce, 'Image file nonce');
@@ -486,25 +491,23 @@ export async function decryptImageBytes(
     throw new MessageCryptoError('Image file nonce has an invalid length.');
   }
 
-  const key = await deriveMessageKey(chatKey, message.epoch, message.id,message.sender_id);
-  try{
+  const key = await deriveMessageKey(chatKey, message.epoch, message.id, message.sender_id);
+  try {
     const decryptedBytes = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
       null,
       encryptedBlobBytes,
-      associatedData(chatId,message.epoch,message.id,message.sender_id),
+      associatedData(chatId, message.epoch, message.id, message.sender_id),
       fileNonce,
       key
     );
     const safeBytes = new Uint8Array(decryptedBytes.byteLength);
     safeBytes.set(decryptedBytes);
     sodium.memzero(decryptedBytes);
-    return new Blob([safeBytes],{type: metadata.mimeType});
-  }catch{
+    return new Blob([safeBytes], { type: metadata.mimeType });
+  } catch {
     throw new MessageCryptoError('Image decryption failed');
-  }finally{
+  } finally {
     sodium.memzero(key);
     sodium.memzero(fileNonce);
   }
 }
-
-

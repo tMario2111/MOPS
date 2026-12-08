@@ -143,6 +143,7 @@ function conversation(
     peer_public_key: friend.public_key,
     peer_signing_public_key: friend.signing_public_key,
     current_epoch: 1,
+    interaction_status: 'allowed',
     latest_message: latestMessage,
   };
 }
@@ -743,19 +744,22 @@ describe('Chat', () => {
       ['non-image file', 'text/plain', 1, 'Please choose a valid image file.'],
       ['empty image', 'image/png', 0, 'Image size must be 5 MB or smaller.'],
       ['oversized image', 'image/png', 5 * 1024 * 1024 + 1, 'Image size must be 5 MB or smaller.'],
-    ] as const)('rejects a %s before encryption or upload', async (_label, mimeType, size, error) => {
-      const root = mountChat();
-      await settle();
-      const file = new File(['file fixture'], 'attachment', { type: mimeType });
-      Object.defineProperty(file, 'size', { value: size });
+    ] as const)(
+      'rejects a %s before encryption or upload',
+      async (_label, mimeType, size, error) => {
+        const root = mountChat();
+        await settle();
+        const file = new File(['file fixture'], 'attachment', { type: mimeType });
+        Object.defineProperty(file, 'size', { value: size });
 
-      await selectImage(root, file);
+        await selectImage(root, file);
 
-      expect(root.textContent).toContain(error);
-      expect(mocks.encryptImageBytes).not.toHaveBeenCalled();
-      expect(fetchAttachment).not.toHaveBeenCalled();
-      expectNoMessagePost();
-    });
+        expect(root.textContent).toContain(error);
+        expect(mocks.encryptImageBytes).not.toHaveBeenCalled();
+        expect(fetchAttachment).not.toHaveBeenCalled();
+        expectNoMessagePost();
+      }
+    );
 
     it('does not request the attachment when verification fails', async () => {
       const incoming = { ...envelope, sender_id: friend.id, server_seq: 1 };

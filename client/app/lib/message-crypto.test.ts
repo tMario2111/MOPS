@@ -151,9 +151,9 @@ describe('message crypto', () => {
       ciphertext[0] ^= 1;
       const altered = { ...envelope, ciphertext: sodium.to_base64(ciphertext, BASE64_VARIANT) };
 
-      await expect(decryptImageMetadata(altered, chatId, chatKey, signingPublicKey)).rejects.toThrow(
-        /message signature verification failed/i
-      );
+      await expect(
+        decryptImageMetadata(altered, chatId, chatKey, signingPublicKey)
+      ).rejects.toThrow(/message signature verification failed/i);
     });
 
     it('rejects metadata when it is verified with a different signing key', async () => {
@@ -195,9 +195,19 @@ describe('message crypto', () => {
     );
 
     it.each([
-      { name: 'non-image file', type: 'text/plain', size: 1, error: 'Selected file must be an image' },
+      {
+        name: 'non-image file',
+        type: 'text/plain',
+        size: 1,
+        error: 'Selected file must be an image',
+      },
       { name: 'empty image', type: mimeType, size: 0, error: MAX_IMAGE_LABEL },
-      { name: 'oversized image', type: mimeType, size: MAX_IMAGE_BYTES + 1, error: MAX_IMAGE_LABEL },
+      {
+        name: 'oversized image',
+        type: mimeType,
+        size: MAX_IMAGE_BYTES + 1,
+        error: MAX_IMAGE_LABEL,
+      },
     ])('rejects a $name before encryption', async ({ type, size, error }) => {
       const file = new File([new Uint8Array(size)], 'test-file', { type });
 
