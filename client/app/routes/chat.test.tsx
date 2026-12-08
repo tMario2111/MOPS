@@ -1555,6 +1555,126 @@ describe('Chat', () => {
       expect(root.textContent).toContain(friend.username);
     });
 
+    it('leaves a group after confirmation', async () => {
+      const root = await openGroupInfo('member');
+      click(button('Leave group'));
+      expect(root.textContent).toContain('lose access to its history');
+      click(button('Stay'));
+      expect(() => button('Confirm leaving')).toThrow();
+
+      click(button('Leave group'));
+      mocks.conversations = [];
+      await act(async () => {
+        button('Confirm leaving').click();
+        await Promise.resolve();
+      });
+      await settle();
+      await settle();
+
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/groups/group-1/leave', {
+        method: 'POST',
+      });
+      expect(root.querySelector('[aria-label="Group members"]')).toBeNull();
+      expect(root.querySelector('aside')?.textContent).not.toContain('Book club');
+    });
+
+    it('warns the last admin that someone else becomes admin', async () => {
+      const root = await openGroupInfo();
+      click(button('Leave group'));
+      expect(root.textContent).toContain('The longest-standing member becomes admin.');
+    });
+
+    it('shows why leaving failed', async () => {
+      const root = await openGroupInfo('member');
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) =>
+          path === '/api/groups/group-1/leave'
+            ? Promise.reject(new Error('Could not reach the server.'))
+            : (base?.(path, options) as Promise<unknown>)
+      );
+      click(button('Leave group'));
+      await act(async () => {
+        button('Confirm leaving').click();
+        await Promise.resolve();
+      });
+      await settle();
+      expect(root.textContent).toContain('Could not reach the server.');
+      expect(button('Leave group')).toBeTruthy();
+    });
+
+    it('rotates the key once after a member left', async () => {
+      mocks.conversations = [{ ...groupItem('group-1', 'Book club'), rotation_required: true }];
+      groupDetails['group-1'] = { ...groupDetail('group-1', 'Book club'), rotation_required: true };
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) => {
+          if (path === '/api/groups/group-1/rotate') {
+            mocks.conversations = [{ ...groupItem('group-1', 'Book club'), current_epoch: 2 }];
+            groupDetails['group-1'] = { ...groupDetail('group-1', 'Book club'), current_epoch: 2 };
+            return Promise.resolve({ current_epoch: 2 });
+          }
+          return base?.(path, options) as Promise<unknown>;
+        }
+      );
+      const root = mountChat();
+      await settle();
+      await settle();
+      await settle();
+
+      const rotations = mocks.apiRequest.mock.calls.filter(
+        ([path]) => path === '/api/groups/group-1/rotate'
+      );
+      expect(rotations).toHaveLength(1);
+      expect(rotations[0][1]).toEqual({
+        body: {
+          expected_epoch: 1,
+          wrapped_keys: [
+            { user_id: currentUser.id, wrapped_key: 'wrapped-for-own-public-key' },
+            { user_id: friend.id, wrapped_key: 'wrapped-for-friend-public-key' },
+          ],
+          info: { ciphertext: 'info-ciphertext', nonce: 'info-nonce', signature: 'info-signature' },
+        },
+      });
+      expect(mocks.encryptGroupInfo).toHaveBeenLastCalledWith(
+        { name: 'Book club', description: 'Weekly plans' },
+        'group-1',
+        2,
+        currentUser.id,
+        expect.any(Uint8Array),
+        expect.any(Uint8Array)
+      );
+      expect(root.textContent).not.toContain('Updating the group key');
+      expect(root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')?.disabled).toBe(
+        false
+      );
+    });
+
+    it('accepts that another member rotated first', async () => {
+      mocks.conversations = [{ ...groupItem('group-1', 'Book club'), rotation_required: true }];
+      groupDetails['group-1'] = { ...groupDetail('group-1', 'Book club'), rotation_required: true };
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) =>
+          path === '/api/groups/group-1/rotate'
+            ? Promise.reject(new ApiError('the group key was already rotated', 409))
+            : (base?.(path, options) as Promise<unknown>)
+      );
+      const root = mountChat();
+      await settle();
+      await settle();
+      await settle();
+
+      expect(root.textContent).toContain('Updating the group key');
+      expect(root.textContent).not.toContain('Try again');
+      expect(root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')?.disabled).toBe(
+        true
+      );
+      expect(
+        mocks.apiRequest.mock.calls.filter(([path]) => path === '/api/groups/group-1/rotate')
+      ).toHaveLength(1);
+    });
+
     it('creates a group with chosen friends and opens it', async () => {
       vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-0000000000aa');
       const root = mountChat();

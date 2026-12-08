@@ -563,6 +563,141 @@ func (h *groupsHandler) removeMember(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"current_epoch": epoch})
 }
 
+// POST /api/groups/:id/leave removes the caller from the group. The leaving
+// member must not create the next key, as they would know it, so the group is
+// marked for rotation and the next remaining member to open it rotates the key.
+// If the last admin leaves, the longest-standing member becomes admin.
+func (h *groupsHandler) leave(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not leave group")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	member, _, ok := h.requireGroupMember(c, ctx, tx, userID, chatID, true)
+	if !ok {
+		return
+	}
+	current, err := activeGroupMembers(ctx, tx, chatID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch group members")
+		return
+	}
+	now := time.Now().UTC()
+	if _, err := tx.NewUpdate().Model((*ChatMember)(nil)).
+		Set("left_at = ?", now).
+		Where("id = ?", member.ID).
+		Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not leave group")
+		return
+	}
+	remaining := make([]uuid.UUID, 0, len(current))
+	for _, id := range current {
+		if id != userID {
+			remaining = append(remaining, id)
+		}
+	}
+	if len(remaining) > 0 {
+		if _, err := tx.NewUpdate().Model((*Chat)(nil)).
+			Set("rotation_required = TRUE").
+			Where("id = ?", chatID).
+			Exec(ctx); err != nil {
+			respondError(c, http.StatusInternalServerError, "could not leave group")
+			return
+		}
+		if member.Role == groupRoleAdmin {
+			if err := promoteIfNoAdmin(ctx, tx, chatID); err != nil {
+				respondError(c, http.StatusInternalServerError, "could not choose a new admin")
+				return
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not leave group")
+		return
+	}
+	h.publishGroupChanged(chatID, current...)
+	c.Status(http.StatusNoContent)
+}
+
+// promoteIfNoAdmin makes the longest-standing active member an admin when no
+// active admin is left.
+func promoteIfNoAdmin(ctx context.Context, tx bun.Tx, chatID uuid.UUID) error {
+	admins, err := tx.NewSelect().Model((*ChatMember)(nil)).
+		Where("chat_id = ? AND left_at IS NULL AND role = ?", chatID, groupRoleAdmin).
+		Count(ctx)
+	if err != nil || admins > 0 {
+		return err
+	}
+	_, err = tx.NewRaw(`
+		UPDATE chat_members SET role = ?
+		WHERE id = (
+			SELECT id FROM chat_members
+			WHERE chat_id = ? AND left_at IS NULL
+			ORDER BY joined_at ASC, id ASC
+			LIMIT 1
+		)`, groupRoleAdmin, chatID).Exec(ctx)
+	return err
+}
+
+// POST /api/groups/:id/rotate completes a pending rotation after a member
+// left. Any remaining member may do it; only the first one succeeds.
+func (h *groupsHandler) rotate(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	var input epochChangeRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the group key")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, chat, ok := h.requireGroupMember(c, ctx, tx, userID, chatID, true)
+	if !ok {
+		return
+	}
+	if !chat.RotationRequired {
+		respondError(c, http.StatusConflict, "the group key was already rotated")
+		return
+	}
+	current, err := activeGroupMembers(ctx, tx, chatID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch group members")
+		return
+	}
+	wrappedKeys, ok := beginEpochChange(c, chat, input, current)
+	if !ok {
+		return
+	}
+	epoch, err := commitEpochChange(ctx, tx, chat, userID, input, wrappedKeys, time.Now().UTC())
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the group key")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the group key")
+		return
+	}
+	h.publishGroupChanged(chatID, current...)
+	c.JSON(http.StatusOK, gin.H{"current_epoch": epoch})
+}
+
 // GET /api/groups/:id/key
 func (h *groupsHandler) getEpochKey(c *gin.Context) {
 	userID := c.MustGet("user_id").(uuid.UUID)

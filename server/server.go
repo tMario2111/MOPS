@@ -131,6 +131,8 @@ func registerGroupRoutes(router *gin.RouterGroup, handler *groupsHandler) {
 	router.PUT("/groups/:id/info", handler.updateInfo)
 	router.POST("/groups/:id/members", handler.addMembers)
 	router.DELETE("/groups/:id/members/:userId", handler.removeMember)
+	router.POST("/groups/:id/leave", handler.leave)
+	router.POST("/groups/:id/rotate", handler.rotate)
 	router.GET("/groups/:id/key", handler.getEpochKey)
 	router.GET("/groups/:id/messages", handler.listMessages)
 	router.POST("/groups/:id/messages", handler.sendMessage)

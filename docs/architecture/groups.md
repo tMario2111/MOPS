@@ -32,6 +32,8 @@ member, so that outsiders cannot tell whether a group exists.
 | `PUT /api/groups/:id/info` | Admins change the encrypted name and description |
 | `POST /api/groups/:id/members` | Admins add friends; rotates the key |
 | `DELETE /api/groups/:id/members/:userId` | Admins remove a member; rotates the key |
+| `POST /api/groups/:id/leave` | Leave the group |
+| `POST /api/groups/:id/rotate` | Complete the key rotation after someone left |
 | `GET /api/groups/:id/key?epoch=` | The caller's sealed chat key for an epoch |
 | `GET /api/groups/:id/messages` | History, with the same paging as direct conversations |
 | `POST /api/groups/:id/messages` | Send an encrypted message |
@@ -103,7 +105,7 @@ client reloads and asks the admin to save again. Members are notified with
 
 The signature shows which member wrote the info. The server, not the signature,
 enforces that only admins can change it: a key rotation by any member re-signs
-the same info (see below).
+the same info (see [leaving](#leaving)).
 
 ### Epoch changes
 
@@ -141,6 +143,27 @@ messages, and gets a `group_changed` event so that the group disappears from
 their list.
 
 Both endpoints notify every member before and after the change.
+
+### Leaving
+
+Any member can leave with `POST /api/groups/:id/leave`. The leaving member must
+not create the next key, because they would then know it. Leaving therefore
+only marks the membership with `left_at` and sets `chats.rotation_required`.
+The key is rotated lazily:
+
+1. While `rotation_required` is set, sending and editing the info answer `409`.
+2. The next remaining member to open the group creates a new key, sealed to the
+   remaining members, and sends it with `POST /api/groups/:id/rotate` (the epoch
+   change body above).
+3. The compare-and-swap lets only the first rotation through; others get `409`
+   and reload. Adding or removing a member also completes a pending rotation.
+
+Until then, the member who left can no longer fetch anything from the group, and
+no message can be sent under a key they know.
+
+If the last admin leaves, the longest-standing remaining member (earliest
+`joined_at`) becomes admin. When the last member leaves, the group simply has no
+members.
 
 ## History visibility
 

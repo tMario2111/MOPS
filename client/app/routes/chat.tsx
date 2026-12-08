@@ -252,6 +252,14 @@ function mergeGroups(
 type ListEntry =
   { kind: 'direct'; conversation: ChatConversation } | { kind: 'group'; group: GroupConversation };
 
+/** The group's epoch moved on while a change was being prepared. */
+class GroupChangedError extends Error {
+  constructor() {
+    super('The group changed in the meantime. Try again.');
+    this.name = 'GroupChangedError';
+  }
+}
+
 /** Direct chats and groups together, most recently active first. */
 function listEntries(direct: ChatConversation[], groups: GroupConversation[]): ListEntry[] {
   const entries: ListEntry[] = [
@@ -462,6 +470,9 @@ export default function Chat() {
   const conversationsRef = useRef<ChatConversation[]>([]);
   const groupsRef = useRef<GroupConversation[]>([]);
   const groupListeners = useRef(new Map<string, Set<GroupMessageListener>>());
+  // `chatID:epoch` of rotations already attempted on this page.
+  const attemptedRotations = useRef(new Set<string>());
+  const rotateSelectedGroup = useRef<() => Promise<void>>(() => Promise.resolve());
   const messagesRef = useRef<RenderedMessage[]>([]);
   // Unwrapped chat keys by `chatID:epoch`; the panel for groups shares them.
   const [chatKeys] = useState(() => new Map<string, Uint8Array>());
@@ -567,6 +578,11 @@ export default function Chat() {
     };
   });
 
+  // After a member leaves, a remaining member's browser creates the next key.
+  const pendingRotation =
+    selectedGroup?.rotation_required && selectedGroupChanged.length === 0 && user && accountKeys
+      ? `${selectedGroup.id}:${selectedGroup.current_epoch}`
+      : null;
   const subscribeToGroup = useCallback((chatID: string, listener: GroupMessageListener) => {
     const listeners = groupListeners.current;
     const set = listeners.get(chatID) ?? new Set<GroupMessageListener>();
@@ -1312,7 +1328,7 @@ export default function Chat() {
       }
       if (changeError instanceof ApiError && changeError.status === 409) {
         await reloadLists();
-        throw new Error('The group changed in the meantime. Try again.');
+        throw new GroupChangedError();
       }
       throw changeError;
     } finally {
@@ -1344,6 +1360,25 @@ export default function Chat() {
           { method: 'DELETE', body }
         )
     );
+  }
+
+  async function handleLeaveGroup(group: GroupConversation) {
+    try {
+      await apiRequest(`/api/groups/${encodeURIComponent(group.id)}/leave`, { method: 'POST' });
+    } catch (leaveError) {
+      if (leaveError instanceof ApiError && leaveError.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      throw leaveError;
+    }
+    setGroupInfoID(null);
+    if (selectedConversationIDRef.current === group.id) {
+      selectedConversationIDRef.current = null;
+      setSelectedConversationID(null);
+    }
+    setGroups((current) => current.filter((item) => item.id !== group.id));
+    await reloadLists();
   }
 
   async function handleCreateGroup(info: GroupInfo, memberIDs: string[]) {
@@ -1381,6 +1416,32 @@ export default function Chat() {
       throw createError;
     }
   }
+
+  useEffect(() => {
+    rotateSelectedGroup.current = () =>
+      selectedGroup
+        ? changeGroupEpoch(
+            selectedGroup,
+            selectedGroup.members.map((member) => member.id),
+            (body) =>
+              apiRequest(`/api/groups/${encodeURIComponent(selectedGroup.id)}/rotate`, { body })
+          )
+        : Promise.resolve();
+  });
+  useEffect(() => {
+    if (!pendingRotation || attemptedRotations.current.has(pendingRotation)) {
+      return;
+    }
+    attemptedRotations.current.add(pendingRotation);
+    rotateSelectedGroup.current().catch((rotationError: unknown) => {
+      // Another member rotated first; the reload already picked that up.
+      if (!(rotationError instanceof GroupChangedError)) {
+        setError(
+          rotationError instanceof Error ? rotationError.message : 'Could not update the group key.'
+        );
+      }
+    });
+  }, [pendingRotation]);
 
   function handleMessageKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -1830,6 +1891,13 @@ export default function Chat() {
                       onReview={() => setVerifyingContactID(selectedGroupChanged[0].id)}
                       onAccept={() => setContactVerification(selectedGroupChanged[0], false)}
                     />
+                  ) : selectedGroup.rotation_required ? (
+                    <p
+                      className="mx-auto max-w-3xl text-center text-[11px] text-muted"
+                      role="status"
+                    >
+                      Someone left the group. Updating the group key…
+                    </p>
                   ) : null
                 }
                 onBack={() => {
@@ -1891,6 +1959,7 @@ export default function Chat() {
           )}
           onAddMembers={(ids) => handleAddMembers(selectedGroup, ids)}
           onRemoveMember={(id) => handleRemoveMember(selectedGroup, id)}
+          onLeave={() => handleLeaveGroup(selectedGroup)}
         />
       )}
       {isCreatingGroup && (

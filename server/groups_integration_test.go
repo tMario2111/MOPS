@@ -413,3 +413,59 @@ func TestIntegrationGroupMemberManagement(t *testing.T) {
 		t.Fatalf("former members after re-adding = %v", former)
 	}
 }
+
+func memberRoles(result map[string]any) map[string]string {
+	roles := map[string]string{}
+	members, _ := result["members"].([]any)
+	for _, raw := range members {
+		item := raw.(map[string]any)
+		roles[item["username"].(string)] = item["role"].(string)
+	}
+	return roles
+}
+
+func TestIntegrationLeavingAGroup(t *testing.T) {
+	env := newIntegrationEnv(t)
+	alice, bob, carol, dave := env.createUser("alice"), env.createUser("bob"),
+		env.createUser("carol"), env.createUser("dave")
+	for _, friend := range []uuid.UUID{bob, carol, dave} {
+		env.befriend(alice, friend)
+	}
+	groupID := env.createTestGroup(alice, bob, carol)
+	base := "/api/groups/" + groupID.String()
+	env.expect(alice, http.MethodPost, base+"/members", addGroupMembersRequest{
+		epochChangeRequest: testEpochChange(1, alice, bob, carol, dave), MemberIDs: []string{dave.String()},
+	}, http.StatusOK)
+
+	// Nothing needs rotating yet.
+	env.expect(bob, http.MethodPost, base+"/rotate", testEpochChange(2, alice, bob, carol, dave), http.StatusConflict)
+
+	// After a member leaves, sending waits for a remaining member to rotate.
+	env.expect(carol, http.MethodPost, base+"/leave", nil, http.StatusNoContent)
+	env.expect(carol, http.MethodGet, base, nil, http.StatusNotFound)
+	env.expect(carol, http.MethodPost, base+"/leave", nil, http.StatusNotFound)
+	if detail := env.expect(bob, http.MethodGet, base, nil, http.StatusOK); detail["rotation_required"] != true {
+		t.Fatalf("rotation not required after leaving: %v", detail)
+	}
+	env.expect(bob, http.MethodPost, base+"/messages", testMessage(2), http.StatusConflict)
+	env.expect(bob, http.MethodPost, base+"/rotate", testEpochChange(2, alice, bob, carol, dave), http.StatusBadRequest)
+	env.expect(bob, http.MethodPost, base+"/rotate", testEpochChange(1, alice, bob, dave), http.StatusConflict)
+	env.expect(carol, http.MethodPost, base+"/rotate", testEpochChange(2, alice, bob, dave), http.StatusNotFound)
+	env.expect(bob, http.MethodPost, base+"/rotate", testEpochChange(2, alice, bob, dave), http.StatusOK)
+	env.expect(dave, http.MethodPost, base+"/rotate", testEpochChange(3, alice, bob, dave), http.StatusConflict)
+	env.expect(dave, http.MethodPost, base+"/messages", testMessage(3), http.StatusCreated)
+	env.expect(carol, http.MethodGet, base+"/key?epoch=3", nil, http.StatusNotFound)
+
+	// The last admin leaving promotes the longest-standing member.
+	env.expect(alice, http.MethodPost, base+"/leave", nil, http.StatusNoContent)
+	roles := memberRoles(env.expect(dave, http.MethodGet, base, nil, http.StatusOK))
+	if len(roles) != 2 || roles["bob"] != groupRoleAdmin || roles["dave"] != groupRoleMember {
+		t.Fatalf("roles after the admin left = %v", roles)
+	}
+	env.expect(dave, http.MethodPost, base+"/rotate", testEpochChange(3, bob, dave), http.StatusOK)
+	env.expect(bob, http.MethodDelete, base+"/members/"+dave.String(), testEpochChange(4, bob), http.StatusOK)
+
+	// The last member can leave too.
+	env.expect(bob, http.MethodPost, base+"/leave", nil, http.StatusNoContent)
+	env.expect(bob, http.MethodGet, base, nil, http.StatusNotFound)
+}

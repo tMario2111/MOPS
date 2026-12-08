@@ -227,6 +227,7 @@ export function GroupInfoPanel({
   addCandidates = [],
   onAddMembers,
   onRemoveMember,
+  onLeave,
   children,
 }: {
   group: GroupConversation;
@@ -240,6 +241,7 @@ export function GroupInfoPanel({
   addCandidates?: GroupCandidate[];
   onAddMembers?: (memberIDs: string[]) => Promise<void>;
   onRemoveMember?: (memberID: string) => Promise<void>;
+  onLeave?: () => Promise<void>;
   /** Sections shown below the member list. */
   children?: ReactNode;
 }) {
@@ -251,6 +253,24 @@ export function GroupInfoPanel({
   const [confirmingRemoval, setConfirmingRemoval] = useState<string | null>(null);
   const [removingID, setRemovingID] = useState<string | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
+  const [leaveState, setLeaveState] = useState<'idle' | 'confirming' | 'leaving'>('idle');
+  const [leaveError, setLeaveError] = useState<string | null>(null);
+
+  async function leave() {
+    if (!onLeave) return;
+    if (leaveState === 'idle') {
+      setLeaveState('confirming');
+      return;
+    }
+    setLeaveError(null);
+    setLeaveState('leaving');
+    try {
+      await onLeave();
+    } catch (error) {
+      setLeaveError(error instanceof Error ? error.message : 'Could not leave the group.');
+      setLeaveState('idle');
+    }
+  }
 
   async function remove(member: GroupMember) {
     if (!onRemoveMember) return;
@@ -408,6 +428,47 @@ export function GroupInfoPanel({
           )}
           {children}
         </div>
+        {onLeave && (
+          <footer className="border-t border-line p-5">
+            {leaveState === 'confirming' && (
+              <p className="mb-2 text-[11px] leading-4 text-muted">
+                You will stop receiving this group&apos;s messages and lose access to its history.
+                {isAdmin &&
+                  group.members.filter((member) => member.role === 'admin').length === 1 &&
+                  group.members.length > 1 &&
+                  ' The longest-standing member becomes admin.'}
+              </p>
+            )}
+            {leaveError && (
+              <p className="mb-2 text-xs text-danger" role="alert">
+                {leaveError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void leave()}
+                disabled={leaveState === 'leaving'}
+                className="flex-1 rounded-lg border border-danger/40 px-3 py-2 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
+              >
+                {leaveState === 'leaving'
+                  ? 'Leaving…'
+                  : leaveState === 'confirming'
+                    ? 'Confirm leaving'
+                    : 'Leave group'}
+              </button>
+              {leaveState === 'confirming' && (
+                <button
+                  type="button"
+                  onClick={() => setLeaveState('idle')}
+                  className="rounded-lg px-3 py-2 text-xs text-muted hover:bg-field hover:text-fg"
+                >
+                  Stay
+                </button>
+              )}
+            </div>
+          </footer>
+        )}
       </aside>
     </div>
   );
