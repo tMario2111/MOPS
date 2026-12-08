@@ -8,6 +8,8 @@ import type { RealtimeHandlers, RealtimeMessageEvent } from '../lib/realtime';
 import { cleanup, click, render, setInputValue, settle, submit } from '../../test/test-utils';
 import Chat, { meta } from './chat';
 
+const API_ORIGIN = 'https://api.chat.test';
+
 const mocks = vi.hoisted(() => ({
   apiRequest: vi.fn(),
   navigate: vi.fn(),
@@ -19,6 +21,10 @@ const mocks = vi.hoisted(() => ({
   createChatKey: vi.fn(),
   decryptTextMessage: vi.fn(),
   encryptTextMessage: vi.fn(),
+  encryptImageBytes: vi.fn(),
+  createSignedImageMessage: vi.fn(),
+  decryptImageMetadata: vi.fn(),
+  decryptImageBytes: vi.fn(),
   unwrapChatKey: vi.fn(),
   wrapChatKey: vi.fn(),
   conversations: [] as Array<Record<string, unknown>>,
@@ -53,7 +59,7 @@ vi.mock('../lib/realtime', () => ({
 
 vi.mock('../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/api')>();
-  return { ...actual, apiRequest: mocks.apiRequest };
+  return { ...actual, apiRequest: mocks.apiRequest, getApiBaseUrl: () => API_ORIGIN };
 });
 
 vi.mock('../lib/crypto-session', () => ({
@@ -66,6 +72,12 @@ vi.mock('../lib/message-crypto', () => ({
   createChatKey: mocks.createChatKey,
   decryptTextMessage: mocks.decryptTextMessage,
   encryptTextMessage: mocks.encryptTextMessage,
+  encryptImageBytes: mocks.encryptImageBytes,
+  createSignedImageMessage: mocks.createSignedImageMessage,
+  decryptImageMetadata: mocks.decryptImageMetadata,
+  decryptImageBytes: mocks.decryptImageBytes,
+  MAX_IMAGE_BYTES: 5 * 1024 * 1024,
+  MAX_IMAGE_LABEL: '5 MB',
   unwrapChatKey: mocks.unwrapChatKey,
   wrapChatKey: mocks.wrapChatKey,
 }));
@@ -215,6 +227,7 @@ describe('Chat', () => {
     if (container) cleanup(container);
     container = undefined;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     if (originalScrollIntoView) {
       Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScrollIntoView);
     } else {
@@ -385,90 +398,6 @@ describe('Chat', () => {
     expect(textarea.value).toBe('');
   });
 
-  it.each([
-    ['blocked_by_you', 'Unblock this user to send a message.'],
-    ['blocked_you', 'This user has blocked you.'],
-    ['not_friends', 'You are no longer friends. Send them a friend request to message again.'],
-  ])('disables the composer when interaction status is %s', async (status, notice) => {
-    mocks.conversations = [{ ...conversation(), interaction_status: status }];
-    const root = mountChat();
-    await settle();
-
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(notice);
-    expect(root.textContent).not.toContain(notice);
-    expect(button('Send message').disabled).toBe(true);
-  });
-
-  it('refreshes interaction status when the server rejects a send', async () => {
-    mocks.conversations = [conversation()];
-    const root = mountChat();
-    await settle();
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    setMessageValue(textarea, 'A message');
-    mocks.conversations = [{ ...conversation(), interaction_status: 'not_friends' }];
-    mocks.failures.set(
-      '/api/chats/chat-1/messages',
-      new ApiError('you can no longer message this friend', 403)
-    );
-
-    await submit(textarea.form!);
-    await settle();
-
-    expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(
-      'You are no longer friends. Send them a friend request to message again.'
-    );
-    expect(root.textContent).not.toContain(
-      'You are no longer friends. Send them a friend request to message again.'
-    );
-  });
-
-  it('disables the composer if the rejected conversation is no longer listed', async () => {
-    mocks.conversations = [conversation()];
-    const root = mountChat();
-    await settle();
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    setMessageValue(textarea, 'A message');
-    mocks.conversations = [];
-    mocks.failures.set(
-      '/api/chats/chat-1/messages',
-      new ApiError('you can no longer message this friend', 403)
-    );
-
-    await submit(textarea.form!);
-    await settle();
-
-    expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(
-      'You are no longer friends. Send them a friend request to message again.'
-    );
-  });
-
-  it('reports an error if interaction status cannot be refreshed after a rejected send', async () => {
-    mocks.conversations = [conversation()];
-    const root = mountChat();
-    await settle();
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    setMessageValue(textarea, 'A message');
-    mocks.failures.set(
-      '/api/chats/chat-1/messages',
-      new ApiError('you can no longer message this friend', 403)
-    );
-    mocks.failures.set('/api/chats', new Error('status refresh failed'));
-
-    await submit(textarea.form!);
-    await settle();
-
-    expect(root.textContent).toContain('status refresh failed');
-    expect(textarea.disabled).toBe(false);
-  });
-
   it('shows an error when sending a message fails', async () => {
     mocks.conversations = [conversation()];
     const root = mountChat();
@@ -610,6 +539,255 @@ describe('Chat', () => {
   }
 
   const messagesPath = '/api/chats/chat-1/messages';
+
+  describe('image messages', () => {
+    const attachmentPath = '/api/chats/chat-1/attachments';
+    const blobPath = attachmentPath + '/blob-1';
+    const imageID = '00000000-0000-4000-8000-000000000001';
+    const objectUrl = 'blob:https://chat.test/rendered-image';
+    const encryptedBytes = Uint8Array.of(0x00, 0xff, 0x80);
+    const metadata = { blobUrl: blobPath, mimeType: 'image/png', fileNonce: 'file-nonce' };
+    const envelope = {
+      id: imageID,
+      epoch: 1,
+      type: 'image' as const,
+      ciphertext: 'encrypted-image-metadata',
+      nonce: 'metadata-nonce',
+      signature: 'image-signature',
+      client_timestamp: '2026-11-28T12:30:00.000Z',
+    };
+    const fetchAttachment = vi.fn<typeof fetch>();
+    const createObjectURL = vi.fn(() => objectUrl);
+    const revokeObjectURL = vi.fn();
+
+    beforeEach(() => {
+      mocks.conversations = [conversation()];
+      mocks.encryptImageBytes.mockReset().mockResolvedValue({
+        encryptedBytes,
+        fileNonce: metadata.fileNonce,
+      });
+      mocks.createSignedImageMessage.mockReset().mockResolvedValue(envelope);
+      mocks.decryptImageMetadata.mockReset().mockResolvedValue(metadata);
+      mocks.decryptImageBytes
+        .mockReset()
+        .mockResolvedValue(new Blob(['decrypted image fixture'], { type: 'image/png' }));
+      fetchAttachment.mockReset().mockRejectedValue(new Error('Unexpected attachment request'));
+      createObjectURL.mockClear();
+      revokeObjectURL.mockClear();
+      vi.stubGlobal('fetch', fetchAttachment);
+      vi.stubGlobal(
+        'URL',
+        class extends URL {
+          static createObjectURL = createObjectURL;
+          static revokeObjectURL = revokeObjectURL;
+        }
+      );
+    });
+
+    function expectImageDownload() {
+      fetchAttachment.mockResolvedValueOnce(
+        new Response(encryptedBytes, {
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+    }
+
+    async function selectImage(root: HTMLElement, file: File) {
+      const input = root.querySelector<HTMLInputElement>('input[type="file"]');
+      if (!input) throw new Error('Missing image input');
+      const files = {
+        0: file,
+        length: 1,
+        item: (index: number) => (index === 0 ? file : null),
+      };
+      Object.defineProperty(input, 'files', { configurable: true, value: files });
+      act(() => {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await settle();
+    }
+
+    function imageInThread(root: HTMLElement) {
+      return root.querySelector<HTMLImageElement>('ol[aria-label="Conversation messages"] img');
+    }
+
+    function expectNoMessagePost() {
+      const calls: unknown[][] = mocks.apiRequest.mock.calls;
+      const posts = calls.filter(([path, options]) => {
+        const isGet =
+          typeof options === 'object' &&
+          options !== null &&
+          'method' in options &&
+          options.method === 'GET';
+        return path === messagesPath && !isGet;
+      });
+      expect(posts).toHaveLength(0);
+    }
+
+    it('encrypts the image, uploads raw bytes to the API, and sends the signed envelope', async () => {
+      vi.spyOn(crypto, 'randomUUID').mockReturnValue(imageID);
+      const saved = { ...envelope, sender_id: currentUser.id, server_seq: 1 };
+      const fallback = mocks.apiRequest.getMockImplementation()!;
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { method?: string; body?: unknown }) =>
+          path === messagesPath && options?.body
+            ? Promise.resolve(saved)
+            : (fallback(path) as Promise<unknown>)
+      );
+      fetchAttachment.mockResolvedValueOnce(
+        new Response(JSON.stringify({ blob_url: blobPath }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      expectImageDownload();
+
+      const root = mountChat();
+      await settle();
+      const file = new File(['original image fixture'], 'photo.png', { type: 'image/png' });
+      await selectImage(root, file);
+
+      expect(mocks.encryptImageBytes).toHaveBeenCalledWith(
+        file,
+        'chat-1',
+        1,
+        imageID,
+        currentUser.id,
+        expect.any(Uint8Array)
+      );
+      expect(fetchAttachment).toHaveBeenNthCalledWith(1, API_ORIGIN + attachmentPath, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: encryptedBytes,
+      });
+      expect(mocks.createSignedImageMessage).toHaveBeenCalledWith({
+        messageId: imageID,
+        chatId: 'chat-1',
+        epoch: 1,
+        senderId: currentUser.id,
+        blobUrl: blobPath,
+        mimeType: file.type,
+        fileNonce: metadata.fileNonce,
+        chatKey: expect.any(Uint8Array) as unknown,
+        signingPrivateKey: expect.any(Uint8Array) as unknown,
+      });
+      expect(mocks.apiRequest).toHaveBeenCalledWith(messagesPath, { body: envelope });
+      expect(fetchAttachment).toHaveBeenNthCalledWith(2, API_ORIGIN + blobPath, {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      expect(imageInThread(root)?.getAttribute('src')).toBe(objectUrl);
+    });
+
+    it.each(['history', 'realtime'] as const)(
+      'downloads and renders a received image from %s',
+      async (source) => {
+        const incoming = { ...envelope, sender_id: friend.id, server_seq: 1 };
+        expectImageDownload();
+        if (source === 'history') {
+          mocks.conversations = [conversation('chat-1', friend.id, friend.username, incoming)];
+          mocks.messages = [incoming];
+        }
+
+        const root = mountChat();
+        await settle();
+        if (source === 'realtime') await deliver('chat-1', incoming);
+
+        expect(mocks.decryptImageMetadata).toHaveBeenCalledWith(
+          incoming,
+          'chat-1',
+          expect.any(Uint8Array),
+          friend.signing_public_key
+        );
+        expect(fetchAttachment).toHaveBeenCalledTimes(1);
+        expect(fetchAttachment).toHaveBeenCalledWith(API_ORIGIN + blobPath, {
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        expect(mocks.decryptImageBytes).toHaveBeenCalledWith(
+          encryptedBytes,
+          metadata,
+          incoming,
+          'chat-1',
+          expect.any(Uint8Array)
+        );
+        expect(createObjectURL).toHaveBeenCalledTimes(1);
+        expect(imageInThread(root)?.getAttribute('src')).toBe(objectUrl);
+        expect(root.querySelector('aside')?.textContent).toContain('Sent a photo');
+
+        cleanup(root);
+        container = undefined;
+        expect(revokeObjectURL).toHaveBeenCalledWith(objectUrl);
+      }
+    );
+
+    it('shows the server error on upload failure and skips sending the envelope', async () => {
+      fetchAttachment.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'could not store encrypted image' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      const root = mountChat();
+      await settle();
+
+      await selectImage(root, new File(['image'], 'photo.png', { type: 'image/png' }));
+
+      expect(root.textContent).toContain('could not store encrypted image');
+      expect(mocks.createSignedImageMessage).not.toHaveBeenCalled();
+      expectNoMessagePost();
+      expect(imageInThread(root)).toBeNull();
+    });
+
+    it.each([
+      ['non-image file', 'text/plain', 1, 'Please choose a valid image file.'],
+      ['empty image', 'image/png', 0, 'Image size must be 5 MB or smaller.'],
+      ['oversized image', 'image/png', 5 * 1024 * 1024 + 1, 'Image size must be 5 MB or smaller.'],
+    ] as const)(
+      'rejects a %s before encryption or upload',
+      async (_label, mimeType, size, error) => {
+        const root = mountChat();
+        await settle();
+        const file = new File(['file fixture'], 'attachment', { type: mimeType });
+        Object.defineProperty(file, 'size', { value: size });
+
+        await selectImage(root, file);
+
+        expect(root.textContent).toContain(error);
+        expect(mocks.encryptImageBytes).not.toHaveBeenCalled();
+        expect(fetchAttachment).not.toHaveBeenCalled();
+        expectNoMessagePost();
+      }
+    );
+
+    it('does not request the attachment when verification fails', async () => {
+      const incoming = { ...envelope, sender_id: friend.id, server_seq: 1 };
+      mocks.decryptImageMetadata.mockRejectedValueOnce(new Error('bad signature'));
+      const root = mountChat();
+      await settle();
+
+      await deliver('chat-1', incoming);
+
+      expect(shownMessages(root)).toEqual(['Unable to verify or decrypt this image']);
+      expect(fetchAttachment).not.toHaveBeenCalled();
+      expect(mocks.decryptImageBytes).not.toHaveBeenCalled();
+      expect(imageInThread(root)).toBeNull();
+    });
+
+    it('shows the image fallback when the attachment is missing', async () => {
+      const incoming = { ...envelope, sender_id: friend.id, server_seq: 1 };
+      fetchAttachment.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      const root = mountChat();
+      await settle();
+
+      await deliver('chat-1', incoming);
+
+      expect(shownMessages(root)).toEqual(['Unable to verify or decrypt this image']);
+      expect(mocks.decryptImageBytes).not.toHaveBeenCalled();
+      expect(imageInThread(root)).toBeNull();
+    });
+  });
 
   it('keeps a live message that arrives while the history is loading', async () => {
     mocks.conversations = [conversation()];

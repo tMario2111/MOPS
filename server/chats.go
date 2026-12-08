@@ -7,6 +7,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -17,13 +20,18 @@ import (
 )
 
 const (
-	maxMessageCiphertext = 128 * 1024
-	maxWrappedChatKey    = 1024
+	maxMessageCiphertext      = 128 * 1024
+	maxWrappedChatKey         = 1024
+	maxImagePlaintextBytes    = 5 * 1024 * 1024
+	maxEncryptedImageBlobSize = maxImagePlaintextBytes + 4096
 )
+
+var blobIDPattern = regexp.MustCompile(`^[a-fA-F0-9-]{36}$`)
 
 type chatsHandler struct {
 	db  *bun.DB
 	hub *realtimeHub
+	attachmentDir string
 }
 
 type createDirectChatRequest struct {
@@ -79,7 +87,10 @@ type chatMessageResponse struct {
 }
 
 func newChatsHandler(db *bun.DB) *chatsHandler {
-	return &chatsHandler{db: db}
+    return &chatsHandler{
+        db:            db,
+        attachmentDir: filepath.Join(os.TempDir(), "chat-attachments"),
+    }
 }
 
 // GET /api/chats
@@ -593,7 +604,7 @@ func validateWrappedEpochKeys(inputs []wrappedEpochKeyInput, userID, peerID uuid
 }
 
 func validateEncryptedMessage(input encryptedMessageInput) error {
-	if input.Epoch < 1 || input.Type != "text" {
+	if input.Epoch < 1 || (input.Type != "text" && input.Type != "image") {
 		return errors.New("unsupported message type or epoch")
 	}
 	ciphertext, err := decodeMessage(input.Ciphertext, maxMessageCiphertext)
@@ -647,4 +658,154 @@ func messageResponse(message Message) chatMessageResponse {
 		ClientTimestamp: message.ClientTimestamp,
 		ServerSeq:       message.ServerSeq,
 	}
+}
+
+func (h *chatsHandler) encryptedBlobPath(chatID uuid.UUID, blobID string) (string, bool) {
+	if !blobIDPattern.MatchString(blobID) {
+		return "", false
+	}
+	chatDir := filepath.Join(h.attachmentDir, chatID.String())
+	fullPath := filepath.Join(chatDir, blobID+".bin")
+	cleanChatDir := filepath.Clean(chatDir) + string(os.PathSeparator)
+	if !filepath.HasPrefix(filepath.Clean(fullPath), cleanChatDir) {
+		return "", false
+	}
+	return fullPath, true
+}
+
+// POST /api/chats/:id/attachments
+func (h *chatsHandler) uploadEncryptedImage(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok{
+		return
+	}
+	ctx := c.Request.Context()
+	if !h.requireMember(c, ctx, userID, chatID) {
+		return
+	}
+
+	var peerID uuid.UUID
+	err := h.db.NewSelect().Model((*ChatMember)(nil)).
+		Column("user_id").
+		Where("chat_id = ? AND user_id <> ? AND left_at IS NULL", chatID, userID).
+		Scan(ctx, &peerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify conversation")
+		return
+	}
+	if err := h.ensureCanMessage(ctx, userID, peerID); err != nil {
+		if errors.Is(err, errChatInteractionDenied) {
+			respondError(c, http.StatusForbidden, "you can no longer message this friend")
+			return
+		}
+		respondError(c, http.StatusInternalServerError, "could not verify friend")
+		return
+	}
+	if c.Request.ContentLength > maxEncryptedImageBlobSize {
+		respondError(c,http.StatusRequestEntityTooLarge,"encrypted image excceds maximum allowed size")
+		return
+	}
+	limitedReader := io.LimitReader(c.Request.Body, maxEncryptedImageBlobSize+1)
+	encryptedBlob, err := io.ReadAll(limitedReader)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "could not read encrypted image")
+		return
+	}
+	if len(encryptedBlob) == 0 {
+		respondError(c, http.StatusBadRequest, "encrypted image is empty")
+		return
+	}
+	if len(encryptedBlob) > maxEncryptedImageBlobSize {
+		respondError(c, http.StatusRequestEntityTooLarge, "encrypted image exceeds maximum allowed size")
+		return
+	}
+	blobId := uuid.New().String()
+	chatDir := filepath.Join(h.attachmentDir, chatID.String())
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not prepare attachment storage")
+		return
+	}
+	finalPath, valid := h.encryptedBlobPath(chatID, blobId)
+	if !valid {
+		respondError(c, http.StatusInternalServerError, "invalid attachment path")
+		return
+	}
+	tmpFile, err := os.CreateTemp(chatDir, ".tmp-*")
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not store encrypted image")
+		return
+	}
+	tmpName := tmpFile.Name()
+	cleanupTemp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+	}
+
+	if _, err := tmpFile.Write(encryptedBlob); err != nil {
+		cleanupTemp()
+		respondError(c, http.StatusInternalServerError, "could not store encrypted image")
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		respondError(c, http.StatusInternalServerError, "could not finalize encrypted image")
+		return
+	}
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		_ = os.Remove(tmpName)
+		respondError(c, http.StatusInternalServerError, "could not store encrypted image")
+		return
+	}
+
+	blobURL := "/api/chats/" + chatID.String() + "/attachments/" + blobId
+	c.JSON(http.StatusCreated, gin.H{
+		"blob_url": blobURL,
+	})
+}
+
+// GET /api/chats/:id/attachments/:blobId
+func (h *chatsHandler) downloadEncryptedAttachment(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+
+	ctx := c.Request.Context()
+	if !h.requireMember(c, ctx, userID, chatID) {
+		return
+	}
+
+	blobPath, valid := h.encryptedBlobPath(chatID, c.Param("blobId"))
+	if !valid {
+		respondError(c, http.StatusBadRequest, "invalid attachment id")
+		return
+	}
+
+	file, err := os.Open(blobPath)
+	if errors.Is(err, os.ErrNotExist) {
+		respondError(c, http.StatusNotFound, "attachment not found")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not open attachment")
+		return
+	}
+	defer func() { _ = file.Close() }()
+
+	info, err := file.Stat()
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not inspect attachment")
+		return
+	}
+
+	c.Header("Content-Type", "application/octet-stream")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "private, no-store")
+	http.ServeContent(c.Writer, c.Request, info.Name(), info.ModTime(), file)
 }
