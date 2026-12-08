@@ -60,6 +60,30 @@ describe('Account TOTP settings', () => {
     return match;
   }
 
+  it('turns email discoverability on and off', async () => {
+    const root = await renderAccount({ ...user, email_discoverable: false } as typeof user);
+    const toggle = root.querySelector<HTMLButtonElement>('[role="switch"]');
+    if (!toggle) throw new Error('Missing email discoverability switch');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(root.textContent).toContain('Your email is never shown to others.');
+
+    apiRequestMock.mockResolvedValueOnce({ email_discoverable: true });
+    click(toggle);
+    await settle();
+    expect(apiRequestMock).toHaveBeenLastCalledWith('/api/users/me/discoverability', {
+      method: 'PUT',
+      body: { email_discoverable: true },
+    });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(root.textContent).toContain('exact email address can find your username');
+
+    apiRequestMock.mockRejectedValueOnce(new Error('Could not save.'));
+    click(toggle);
+    await settle();
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(root.textContent).toContain('Could not save.');
+  });
+
   it('starts enrollment, requires saved recovery codes, then enables TOTP', async () => {
     await renderAccount();
     apiRequestMock.mockResolvedValueOnce(setup);

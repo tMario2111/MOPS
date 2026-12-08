@@ -46,7 +46,7 @@ export default function Search() {
         </header>
 
         <div className="px-4 py-5 sm:px-7">
-          <UserSearch inputId="user-search" placeholder="Search usernames..." />
+          <UserSearch inputId="user-search" placeholder="Username or email" />
         </div>
 
         <footer className="flex items-center gap-2 border-t border-line px-4 py-4 text-[11px] text-muted sm:px-7">

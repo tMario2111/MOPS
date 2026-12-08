@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -49,7 +50,8 @@ func newIntegrationEnv(t *testing.T) *integrationEnv {
 		t.Fatalf("refusing to empty database %q: its name must contain \"test\"", name)
 	}
 	for _, setup := range []func(context.Context, *bun.DB) error{
-		createTables, ensureBlockUniqueIndex, ensureGroupSchema, ensureUserSearchIndex,
+		createTables, ensureBlockUniqueIndex, ensureGroupSchema, ensureEmailDiscoverySchema,
+		ensureUserSearchIndex,
 	} {
 		if err := setup(ctx, db); err != nil {
 			t.Fatalf("prepare schema: %v", err)
@@ -84,6 +86,7 @@ func newIntegrationEnv(t *testing.T) *integrationEnv {
 	registerGroupRoutes(api, newGroupsHandler(db, hub))
 	users := newUsersHandler(db)
 	api.GET("/users/search", users.search)
+	api.PUT("/users/me/discoverability", users.setDiscoverability)
 
 	return &integrationEnv{t: t, db: db, router: router}
 }
@@ -468,4 +471,62 @@ func TestIntegrationLeavingAGroup(t *testing.T) {
 	// The last member can leave too.
 	env.expect(bob, http.MethodPost, base+"/leave", nil, http.StatusNoContent)
 	env.expect(bob, http.MethodGet, base, nil, http.StatusNotFound)
+}
+
+func searchUsernames(result map[string]any) []string {
+	var names []string
+	users, _ := result["users"].([]any)
+	for _, raw := range users {
+		item := raw.(map[string]any)
+		if _, leaked := item["email"]; leaked {
+			panic("search results must not include emails")
+		}
+		names = append(names, item["username"].(string))
+	}
+	return names
+}
+
+func TestIntegrationEmailDiscoverability(t *testing.T) {
+	env := newIntegrationEnv(t)
+	alice, dave, erin := env.createUser("alice"), env.createUser("dave"), env.createUser("erin")
+	search := func(query string) []string {
+		return searchUsernames(env.expect(alice, http.MethodGet, "/api/users/search?q="+url.QueryEscape(query), nil, http.StatusOK))
+	}
+
+	// Accounts are hidden until their owner opts in.
+	if got := search("dave@example.test"); len(got) != 0 {
+		t.Fatalf("hidden account found: %v", got)
+	}
+	env.expect(dave, http.MethodPut, "/api/users/me/discoverability", map[string]any{}, http.StatusBadRequest)
+	env.expect(dave, http.MethodPut, "/api/users/me/discoverability", map[string]any{"email_discoverable": true}, http.StatusOK)
+	if got := search("  Dave@Example.TEST "); len(got) != 1 || got[0] != "dave" {
+		t.Fatalf("exact email search = %v", got)
+	}
+	// Only exact addresses match, never parts of one.
+	for _, partial := range []string{"dave@example", "ave@example.test", "@example.test"} {
+		code, result := env.call(alice, http.MethodGet, "/api/users/search?q="+url.QueryEscape(partial), nil)
+		if code == http.StatusOK && len(searchUsernames(result)) != 0 {
+			t.Fatalf("partial email %q matched %v", partial, result)
+		}
+	}
+	if got := search("erin@example.test"); len(got) != 0 {
+		t.Fatalf("erin did not opt in but was found: %v", got)
+	}
+	// People cannot find themselves, and blocks hide accounts both ways.
+	env.expect(erin, http.MethodPut, "/api/users/me/discoverability", map[string]any{"email_discoverable": true}, http.StatusOK)
+	if got := searchUsernames(env.expect(erin, http.MethodGet, "/api/users/search?q=erin%40example.test", nil, http.StatusOK)); len(got) != 0 {
+		t.Fatalf("self search = %v", got)
+	}
+	if _, err := env.db.NewInsert().Model(&Block{BlockerID: dave, BlockedID: alice, CreatedAt: time.Now().UTC()}).
+		Exec(context.Background()); err != nil {
+		t.Fatalf("block: %v", err)
+	}
+	if got := search("dave@example.test"); len(got) != 0 {
+		t.Fatalf("blocked account found: %v", got)
+	}
+	// Turning it off hides the account again.
+	env.expect(erin, http.MethodPut, "/api/users/me/discoverability", map[string]any{"email_discoverable": false}, http.StatusOK)
+	if got := search("erin@example.test"); len(got) != 0 {
+		t.Fatalf("account found after opting out: %v", got)
+	}
 }

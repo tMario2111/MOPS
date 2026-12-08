@@ -281,13 +281,14 @@ export default function Friends() {
               <div className="rounded-xl border border-line bg-card p-4 shadow-sm">
                 <h3 className="text-sm font-medium">Add a friend</h3>
                 <p className="mt-1 text-xs text-muted">
-                  Search by full or partial username, then pick the person you want to connect with.
+                  Search by full or partial username, or by exact email if they allow it, then pick
+                  the person you want to connect with.
                 </p>
                 <div className="mt-3">
                   <UserSearch
                     key={searchKey}
                     inputId="friend-search"
-                    placeholder="Search usernames..."
+                    placeholder="Username or email"
                     onSelect={(user) => void handleSendRequest(user)}
                     getAction={searchActionFor}
                   />

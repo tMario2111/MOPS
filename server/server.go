@@ -41,6 +41,10 @@ func main() {
 		log.Fatal("group schema initialization failed: ", err)
 	}
 
+	if err := ensureEmailDiscoverySchema(ctx, db); err != nil {
+		log.Fatal("email discoverability initialization failed: ", err)
+	}
+
 	if err := ensureUserSearchIndex(ctx, db); err != nil {
 		log.Fatal("user search index initialization failed: ", err)
 	}
@@ -79,6 +83,7 @@ func main() {
 
 	usersHandler := newUsersHandler(db)
 	protected.GET("/users/search", usersHandler.search)
+	protected.PUT("/users/me/discoverability", usersHandler.setDiscoverability)
 	registerBlockRoutes(protected, blocksHandler)
 
 	protected.GET("/auth/me", auth.currentUser)

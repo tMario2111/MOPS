@@ -43,6 +43,8 @@ describe('Privacy summary', () => {
       'who is in each one',
       'Who your friends are',
       'Your IP address',
+      'who the group admins are',
+      'only if you turn that on',
     ]) {
       expect(content).toContain(item);
     }

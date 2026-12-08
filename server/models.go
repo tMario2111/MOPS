@@ -10,9 +10,11 @@ import (
 type User struct {
 	bun.BaseModel `bun:"table:users"`
 
-	ID                       uuid.UUID      `bun:"id,pk,type:uuid"`
-	Username                 string         `bun:"username,notnull,unique"`
-	Email                    string         `bun:"email,notnull,unique"`
+	ID       uuid.UUID `bun:"id,pk,type:uuid"`
+	Username string    `bun:"username,notnull,unique"`
+	Email    string    `bun:"email,notnull,unique"`
+	// EmailDiscoverable lets others find the account by its exact email (opt-in).
+	EmailDiscoverable        bool           `bun:"email_discoverable,notnull"`
 	TOTPSecretEncrypted      *string        `bun:"totp_secret_encrypted,nullzero"`
 	PublicKey                string         `bun:"public_key,notnull"`
 	SigningPublicKey         string         `bun:"signing_public_key,notnull"`

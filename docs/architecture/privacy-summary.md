@@ -10,15 +10,20 @@ under the message box.
 
 ## What it states
 
-- Message text, conversation keys, and private keys are encrypted in the
-  browser; the server stores only ciphertext. The password is never sent.
+- Message text, conversation keys, private keys, and group names and
+  descriptions are encrypted in the browser; the server stores only
+  ciphertext. The password is never sent.
 - The metadata the server can see: account details (username, email, public
   keys, creation time), friendships and friend requests, which conversations
-  exist and who is in them, when each message is sent, by whom, and its size,
+  and groups exist, who is in them, who the group admins are, and when people
+  join or leave, when each message is sent, by whom, and its size,
   sign-in and activity times, live connections, IP addresses and requests in
   the server logs, and whether two-factor authentication is on.
+- Others can find an account by its exact email address only if its owner
+  turned that on (`FR-CON-01`); search results never include emails.
 - There is no forward secrecy: exposing a conversation key exposes every
-  message in it, and exposing the password together with the encrypted private
+  message encrypted with it (a group's key changes only when its members
+  change), and exposing the password together with the encrypted private
   keys exposes every conversation.
 - Users trust the server to hand out the right public keys unless they confirm
   them with their contacts.
@@ -32,5 +37,5 @@ the required statements and reject such claims.
 ## Keeping it accurate
 
 Update the page and this document whenever what the server stores, logs, or can
-infer changes. Group conversations, which `NFR-PRV-05` also mentions, do not
-exist yet; when they are added, list group membership as visible metadata.
+infer changes. Group membership is listed as visible metadata, as
+`NFR-PRV-05` requires; see [groups](groups.md).

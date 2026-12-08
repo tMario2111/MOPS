@@ -35,7 +35,8 @@ interface SearchOutcome {
 }
 
 const minQueryLength = 2;
-const maxQueryLength = 64;
+// Long enough for an email address; usernames are at most 64 characters.
+const maxQueryLength = 254;
 const searchDelayMs = 300;
 
 function ResultAvatar({ username }: { username: string }) {
@@ -52,7 +53,8 @@ function ResultAvatar({ username }: { username: string }) {
 /**
  * Debounced username search shared by the "Find people" page and the
  * "Add friend" panel. Results come from the trigram-based search endpoint, so
- * partial usernames match in addition to exact ones.
+ * partial usernames match in addition to exact ones. A query with an `@` finds
+ * the one account with exactly that email, if its owner allows it.
  */
 export function UserSearch({
   inputId,
@@ -117,7 +119,7 @@ export function UserSearch({
   return (
     <div>
       <label className="sr-only" htmlFor={inputId}>
-        Username
+        Username or email
       </label>
       <input
         id={inputId}
@@ -142,7 +144,11 @@ export function UserSearch({
             {currentSearch.error}
           </p>
         ) : currentSearch.users.length === 0 ? (
-          <p className="text-sm text-muted">No users match “{currentSearch.query}”.</p>
+          <p className="text-sm text-muted">
+            {currentSearch.query.includes('@')
+              ? `No one can be found with “${currentSearch.query}”. People choose whether others can find them by email.`
+              : `No users match “${currentSearch.query}”.`}
+          </p>
         ) : (
           <ul className="divide-y divide-line" aria-label="Search results">
             {currentSearch.users.map((user) => {

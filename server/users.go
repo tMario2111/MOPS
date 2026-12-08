@@ -52,6 +52,11 @@ func ensureUserSearchIndex(ctx context.Context, db *bun.DB) error {
 func (h *usersHandler) search(c *gin.Context) {
 	userId := c.MustGet("user_id").(uuid.UUID)
 
+	if strings.Contains(c.Query("q"), "@") {
+		h.searchByEmail(c, userId)
+		return
+	}
+
 	query, err := normalizeSearchQuery(c.Query("q"))
 	if err != nil {
 		respondError(c, http.StatusBadRequest, err.Error())
@@ -93,6 +98,73 @@ func (h *usersHandler) search(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"users": results})
+}
+
+// searchByEmail finds the one account with exactly this email, and only if
+// its owner opted in. It never matches partially, so it cannot be used to list
+// addresses, and results never include the email.
+func (h *usersHandler) searchByEmail(c *gin.Context, userID uuid.UUID) {
+	email, err := normalizeEmailQuery(c.Query("q"))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	var users []User
+	err = h.db.NewSelect().Model(&users).
+		ModelTableExpr("users AS u").
+		ColumnExpr("u.id, u.username").
+		Where("u.email = ?", email).
+		Where("u.email_discoverable").
+		Where("u.deleted_at IS NULL").
+		Where("u.id != ?", userID).
+		Where("NOT EXISTS (?)", h.db.NewSelect().Model((*Block)(nil)).
+			ColumnExpr("1").
+			Where("(blocker_id = ? AND blocked_id = u.id) OR (blocker_id = u.id AND blocked_id = ?)", userID, userID)).
+		Limit(1).
+		Scan(c.Request.Context())
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not search users")
+		return
+	}
+	results := make([]userSearchResult, 0, len(users))
+	for _, user := range users {
+		results = append(results, userSearchResult{ID: user.ID.String(), Username: user.Username})
+	}
+	c.JSON(http.StatusOK, gin.H{"users": results})
+}
+
+// normalizeEmailQuery lowercases an email search the way registration stores
+// addresses, and rejects anything that is not shaped like one address.
+func normalizeEmailQuery(raw string) (string, error) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	at := strings.Index(email, "@")
+	if len(email) > 254 || at < 1 || at != strings.LastIndex(email, "@") || at == len(email)-1 ||
+		strings.ContainsAny(email, " \t\r\n") {
+		return "", errors.New("enter a complete email address")
+	}
+	return email, nil
+}
+
+type discoverabilityRequest struct {
+	EmailDiscoverable *bool `json:"email_discoverable"`
+}
+
+// PUT /api/users/me/discoverability turns finding the account by email on or off.
+func (h *usersHandler) setDiscoverability(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	var input discoverabilityRequest
+	if err := c.ShouldBindJSON(&input); err != nil || input.EmailDiscoverable == nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if _, err := h.db.NewUpdate().Model((*User)(nil)).
+		Set("email_discoverable = ?", *input.EmailDiscoverable).
+		Where("id = ? AND deleted_at IS NULL", userID).
+		Exec(c.Request.Context()); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not update discoverability")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"email_discoverable": *input.EmailDiscoverable})
 }
 
 func normalizeSearchQuery(raw string) (string, error) {

@@ -57,6 +57,16 @@ func ensureBlockUniqueIndex(ctx context.Context, db *bun.DB) error {
 	return nil
 }
 
+// ensureEmailDiscoverySchema adds the opt-in email discoverability setting to
+// databases created before it existed. Existing accounts stay hidden.
+func ensureEmailDiscoverySchema(ctx context.Context, db *bun.DB) error {
+	if _, err := db.ExecContext(ctx,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_discoverable boolean NOT NULL DEFAULT false`); err != nil {
+		return fmt.Errorf("add email discoverability setting: %w", err)
+	}
+	return nil
+}
+
 // ensureGroupSchema adds the group columns to databases created before groups
 // existed. CREATE TABLE IF NOT EXISTS does not add columns to existing tables.
 func ensureGroupSchema(ctx context.Context, db *bun.DB) error {
