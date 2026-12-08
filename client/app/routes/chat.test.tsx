@@ -31,7 +31,18 @@ const mocks = vi.hoisted(() => ({
   saveContactKeys: vi.fn(),
   safetyNumber: vi.fn(),
   matchesAccountKeys: vi.fn(),
+  encryptGroupInfo: vi.fn(),
+  decryptGroupInfo: vi.fn(),
 }));
+
+vi.mock('../lib/group-crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/group-crypto')>();
+  return {
+    ...actual,
+    encryptGroupInfo: mocks.encryptGroupInfo,
+    decryptGroupInfo: mocks.decryptGroupInfo,
+  };
+});
 
 vi.mock('../lib/contact-keys', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/contact-keys')>();
@@ -62,6 +73,7 @@ vi.mock('../lib/crypto-session', () => ({
 }));
 
 vi.mock('../lib/message-crypto', () => ({
+  MessageCryptoError: class MessageCryptoError extends Error {},
   clearChatKey: mocks.clearChatKey,
   createChatKey: mocks.createChatKey,
   decryptTextMessage: mocks.decryptTextMessage,
@@ -185,6 +197,18 @@ describe('Chat', () => {
     mocks.saveContactKeys.mockReset().mockResolvedValue(undefined);
     mocks.safetyNumber.mockReset().mockResolvedValue(SAFETY_NUMBER);
     mocks.matchesAccountKeys.mockReset().mockResolvedValue(true);
+    mocks.encryptGroupInfo.mockReset().mockResolvedValue({
+      ciphertext: 'info-ciphertext',
+      nonce: 'info-nonce',
+      signature: 'info-signature',
+      epoch: 1,
+      updated_by: currentUser.id,
+    });
+    mocks.decryptGroupInfo
+      .mockReset()
+      .mockImplementation((info: { ciphertext: string }) =>
+        Promise.resolve({ name: info.ciphertext, description: 'Weekly plans' })
+      );
     mocks.searchParams = '';
     mocks.apiRequest.mockImplementation((path: string) => {
       if (mocks.failures.has(path)) {
@@ -1080,6 +1104,336 @@ describe('Chat', () => {
       await settle();
 
       expect(root.textContent).toContain('Could not save contact verification on this device.');
+    });
+  });
+
+  describe('groups', () => {
+    const member = {
+      id: friend.id,
+      username: friend.username,
+      public_key: friend.public_key,
+      signing_public_key: friend.signing_public_key,
+      role: 'member',
+      joined_epoch: 1,
+      joined_at: '2026-11-27T12:00:00.000Z',
+    };
+    const self = {
+      ...member,
+      id: currentUser.id,
+      username: currentUser.username,
+      public_key: ownKeys.public_key,
+      signing_public_key: ownKeys.signing_public_key,
+      role: 'admin',
+    };
+
+    function groupItem(
+      id = 'group-1',
+      name = 'Book club',
+      latest: ReturnType<typeof message> | null = null,
+      activity = '2026-11-27T12:00:00.000Z'
+    ) {
+      return {
+        type: 'group',
+        id,
+        current_epoch: 1,
+        rotation_required: false,
+        role: 'admin',
+        member_count: 2,
+        info: {
+          ciphertext: name,
+          nonce: 'n',
+          signature: 's',
+          epoch: 1,
+          updated_by: currentUser.id,
+        },
+        latest_message: latest,
+        activity_at: activity,
+      };
+    }
+
+    function groupDetail(id: string, name: string, members = [self, member]) {
+      return {
+        id,
+        current_epoch: 1,
+        rotation_required: false,
+        role: 'admin',
+        joined_epoch: 1,
+        info: groupItem(id, name).info,
+        members,
+        former_members: [],
+      };
+    }
+
+    let groupMessages: Array<ReturnType<typeof message>> = [];
+    let groupDetails: Record<string, ReturnType<typeof groupDetail>> = {};
+
+    beforeEach(() => {
+      groupMessages = [];
+      groupDetails = {};
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) => {
+          const match = /^\/api\/groups\/([^/?]+)(.*)$/.exec(path);
+          if (path === '/api/groups') {
+            mocks.conversations = [...mocks.conversations, groupItem('group-new', 'Hikers')];
+            groupDetails['group-new'] = groupDetail('group-new', 'Hikers');
+            return Promise.resolve({ id: 'group-new' });
+          }
+          if (match) {
+            const [, id, rest] = match;
+            if (rest === '') return Promise.resolve(groupDetails[id]);
+            if (rest.startsWith('/key')) {
+              return Promise.resolve({ epoch: 1, wrapped_key: 'wrapped-group-key' });
+            }
+            if (rest === '/messages' && options?.body) {
+              return Promise.resolve({
+                ...message(String(options.body.id), currentUser.id, 'Hello group'),
+                server_seq: 9,
+              });
+            }
+            if (rest.startsWith('/messages')) return Promise.resolve({ messages: groupMessages });
+          }
+          return base?.(path, options) as Promise<unknown>;
+        }
+      );
+    });
+
+    it('lists groups with direct chats, newest first, and opens a group', async () => {
+      mocks.conversations = [
+        { ...conversation('chat-1'), activity_at: '2026-11-20T10:00:00.000Z' },
+        groupItem(
+          'group-1',
+          'Book club',
+          message('g-preview', friend.id, 'See you Friday', '2026-11-27T12:30:00.000Z', 2)
+        ),
+      ];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+      groupMessages = [
+        message('g-1', friend.id, 'Welcome', '2026-11-27T12:29:00.000Z', 1),
+        message('g-2', currentUser.id, 'Thanks', '2026-11-27T12:30:00.000Z', 2),
+      ];
+
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      const names = [...root.querySelectorAll('aside li button .truncate.text-sm')].map(
+        (item) => item.textContent
+      );
+      expect(names).toEqual(['Book club', friend.username]);
+      expect(root.querySelector('aside')?.textContent).toContain('See you Friday');
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/groups/group-1', { method: 'GET' });
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/groups/group-1/messages', {
+        method: 'GET',
+      });
+      const thread = root.querySelector('ol[aria-label="Group messages"]');
+      expect(thread?.textContent).toContain(friend.username);
+      expect(thread?.textContent).toContain('Welcome');
+      expect(thread?.textContent).toContain('Thanks');
+      expect(root.querySelector('h2')?.textContent).toBe('Book club');
+      expect(root.textContent).toContain('2 members · Weekly plans');
+    });
+
+    it('shows a group whose info cannot be verified', async () => {
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+      mocks.decryptGroupInfo.mockRejectedValue(new Error('bad signature'));
+
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      expect(root.querySelector('aside')?.textContent).toContain('Unverified group');
+    });
+
+    it('sends an encrypted group message', async () => {
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+
+      const root = mountChat();
+      await settle();
+      await settle();
+      const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+      if (!textarea) throw new Error('Missing message input');
+      setMessageValue(textarea, 'Hello group');
+      await submit(textarea.form!);
+      await settle();
+
+      expect(mocks.encryptTextMessage).toHaveBeenCalledWith(
+        'Hello group',
+        'group-1',
+        1,
+        expect.any(String),
+        currentUser.id,
+        expect.any(Uint8Array),
+        expect.any(Uint8Array)
+      );
+      expect(mocks.apiRequest).toHaveBeenCalledWith(
+        '/api/groups/group-1/messages',
+        expect.objectContaining({
+          body: expect.objectContaining({ epoch: 1 }) as unknown,
+        })
+      );
+      expect(root.querySelector('ol[aria-label="Group messages"]')?.textContent).toContain(
+        'Hello group'
+      );
+      expect(textarea.value).toBe('');
+    });
+
+    it('reloads the group when a send is refused because the key changed', async () => {
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) =>
+          path === '/api/groups/group-1/messages' && options?.body
+            ? Promise.reject(new ApiError('conversation key has changed', 409))
+            : (base?.(path, options) as Promise<unknown>)
+      );
+
+      const root = mountChat();
+      await settle();
+      await settle();
+      const detailCalls = () =>
+        mocks.apiRequest.mock.calls.filter(([path]) => path === '/api/groups/group-1').length;
+      const before = detailCalls();
+      const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+      setMessageValue(textarea!, 'Hello group');
+      await submit(textarea!.form!);
+      await settle();
+
+      expect(root.textContent).toContain('The group changed.');
+      expect(detailCalls()).toBeGreaterThan(before);
+    });
+
+    it('delivers live group messages and refreshes on group changes', async () => {
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      await deliver('group-1', message('g-live', friend.id, 'Live in group', undefined, 3));
+      expect(root.querySelector('ol[aria-label="Group messages"]')?.textContent).toContain(
+        'Live in group'
+      );
+      expect(root.querySelector('aside')?.textContent).toContain('Live in group');
+
+      groupDetails['group-1'] = groupDetail('group-1', 'Renamed club');
+      mocks.conversations = [groupItem('group-1', 'Renamed club')];
+      await act(async () => {
+        realtime().onGroupChanged?.({ type: 'group_changed', chat_id: 'group-1' });
+        await Promise.resolve();
+      });
+      await settle();
+      await settle();
+      expect(root.querySelector('h2')?.textContent).toBe('Renamed club');
+    });
+
+    it('drops a group the user was removed from', async () => {
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      mocks.conversations = [];
+      await act(async () => {
+        realtime().onGroupChanged?.({ type: 'group_changed', chat_id: 'group-1' });
+        await Promise.resolve();
+      });
+      await settle();
+
+      expect(root.querySelector('aside')?.textContent).not.toContain('Book club');
+      expect(root.textContent).toContain('Choose a conversation');
+    });
+
+    it('creates a group with chosen friends and opens it', async () => {
+      vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-0000000000aa');
+      const root = mountChat();
+      await settle();
+
+      click(button('New group'));
+      const dialog = root.ownerDocument.querySelector('[role="dialog"]');
+      if (!dialog) throw new Error('Missing dialog');
+      const create = [...dialog.querySelectorAll('button')].find(
+        (item) => item.textContent === 'Create group'
+      )!;
+      await submit(create.form!);
+      expect(dialog.textContent).toContain('Enter a group name.');
+
+      setInputValue(dialog.querySelector<HTMLInputElement>('[aria-label="Group name"]')!, 'Hikers');
+      await submit(create.form!);
+      expect(dialog.textContent).toContain('Choose at least one friend.');
+
+      click(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+      await submit(create.form!);
+      await settle();
+      await settle();
+
+      expect(mocks.encryptGroupInfo).toHaveBeenCalledWith(
+        { name: 'Hikers', description: '' },
+        '00000000-0000-4000-8000-0000000000aa',
+        1,
+        currentUser.id,
+        expect.any(Uint8Array),
+        expect.any(Uint8Array)
+      );
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/groups', {
+        body: {
+          chat_id: '00000000-0000-4000-8000-0000000000aa',
+          member_ids: [friend.id],
+          wrapped_keys: [
+            { user_id: currentUser.id, wrapped_key: 'wrapped-for-own-public-key' },
+            { user_id: friend.id, wrapped_key: 'wrapped-for-friend-public-key' },
+          ],
+          info: { ciphertext: 'info-ciphertext', nonce: 'info-nonce', signature: 'info-signature' },
+        },
+      });
+      expect(root.ownerDocument.querySelector('[role="dialog"]')).toBeNull();
+      expect(root.querySelector('h2')?.textContent).toBe('Hikers');
+    });
+
+    it('does not offer friends whose keys changed and shows create errors', async () => {
+      mocks.loadContactKeys.mockResolvedValue({
+        [friend.id]: {
+          public_key: 'old-public-key',
+          signing_public_key: 'old-signing-key',
+          verified: false,
+        },
+      });
+      const root = mountChat();
+      await settle();
+
+      click(button('New group'));
+      const dialog = root.ownerDocument.querySelector('[role="dialog"]')!;
+      const checkbox = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(checkbox.disabled).toBe(true);
+      expect(dialog.textContent).toContain('Keys changed');
+
+      click(button('Cancel'));
+      expect(root.ownerDocument.querySelector('[role="dialog"]')).toBeNull();
+    });
+
+    it('blocks sending while a member has unaccepted new keys', async () => {
+      mocks.loadContactKeys.mockResolvedValue({
+        [friend.id]: {
+          public_key: 'old-public-key',
+          signing_public_key: 'old-signing-key',
+          verified: false,
+        },
+      });
+      mocks.friends = [];
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club');
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      expect(root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')?.disabled).toBe(
+        true
+      );
+      expect(root.textContent).toContain(friend.username);
     });
   });
 

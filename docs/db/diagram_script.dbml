@@ -51,9 +51,15 @@ Table chats {
   type text [not null]
   created_by uuid [ref: > users.id]
   current_epoch integer [not null, default: 1]
-  dm_pair_key text [unique]
+  dm_pair_key text [unique, note: 'NULL for groups']
   encrypted_name text
   created_at timestamptz [not null]
+  encrypted_info text [note: 'Group name and description, encrypted and signed by a member']
+  info_nonce text
+  info_signature text
+  info_epoch integer
+  info_updated_by uuid [ref: > users.id]
+  rotation_required boolean [not null, default: false]
 }
 
 Table chat_members {
@@ -63,6 +69,7 @@ Table chat_members {
   role text [not null, default: 'member']
   joined_at timestamptz [not null]
   left_at timestamptz
+  joined_epoch integer [not null, default: 1, note: 'First epoch the member can read']
 
   indexes {
     (chat_id, user_id) [unique]

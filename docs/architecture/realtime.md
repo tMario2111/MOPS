@@ -19,8 +19,8 @@ Covers `FR-NOT-01` (persistent connection) and `FR-NOT-02` (offline delivery).
 
 ## Events
 
-After a message is stored, it is pushed to every connection of both conversation
-members, so the sender's other tabs and devices stay in sync. Clients
+After a message is stored, it is pushed to every connection of every
+conversation member, so the sender's other tabs and devices stay in sync. Clients
 deduplicate by message ID and order by `server_seq`.
 
 ```json
@@ -30,6 +30,10 @@ deduplicate by message ID and order by `server_seq`.
 `message` has the same shape as in `GET /api/chats/:id/messages`. It carries
 only ciphertext, nonce, and signature; the recipient verifies and decrypts it
 exactly as it does for history.
+
+Group changes are announced with
+`{ "type": "group_changed", "chat_id": "<uuid>" }`; see
+[groups](groups.md#real-time-events).
 
 ## Offline delivery
 

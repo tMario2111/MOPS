@@ -35,6 +35,7 @@ describe('connectRealtime', () => {
     onConnected: vi.fn(),
     onDisconnected: vi.fn(),
     onMessage: vi.fn(),
+    onGroupChanged: vi.fn(),
     onSessionEnded: vi.fn(),
   };
 
@@ -68,6 +69,17 @@ describe('connectRealtime', () => {
     expect(handlers.onConnected).toHaveBeenCalledTimes(1);
     expect(handlers.onMessage).toHaveBeenCalledTimes(1);
     expect(handlers.onMessage).toHaveBeenCalledWith(event);
+  });
+
+  it('passes on group change events', () => {
+    connectRealtime(handlers);
+
+    latestSocket().onmessage?.({ data: JSON.stringify({ type: 'group_changed', chat_id: 'g-1' }) });
+    latestSocket().onmessage?.({ data: JSON.stringify({ type: 'group_changed', chat_id: 7 }) });
+
+    expect(handlers.onGroupChanged).toHaveBeenCalledTimes(1);
+    expect(handlers.onGroupChanged).toHaveBeenCalledWith({ type: 'group_changed', chat_id: 'g-1' });
+    expect(handlers.onMessage).not.toHaveBeenCalled();
   });
 
   it('reconnects with a growing delay', async () => {

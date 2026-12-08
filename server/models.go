@@ -61,9 +61,20 @@ type Chat struct {
 	Type          string     `bun:"type,notnull"`
 	CreatedBy     *uuid.UUID `bun:"created_by,type:uuid"`
 	CurrentEpoch  int        `bun:"current_epoch,notnull,default:1"`
-	DMPairKey     string     `bun:"dm_pair_key,unique"`
+	DMPairKey     string     `bun:"dm_pair_key,unique,nullzero"`
 	EncryptedName *string    `bun:"encrypted_name,nullzero"`
 	CreatedAt     time.Time  `bun:"created_at,notnull"`
+
+	// Group info (name and description) encrypted by a member under the chat
+	// key of InfoEpoch and signed with that member's Ed25519 key.
+	EncryptedInfo *string    `bun:"encrypted_info,nullzero"`
+	InfoNonce     *string    `bun:"info_nonce,nullzero"`
+	InfoSignature *string    `bun:"info_signature,nullzero"`
+	InfoEpoch     *int       `bun:"info_epoch,nullzero"`
+	InfoUpdatedBy *uuid.UUID `bun:"info_updated_by,type:uuid,nullzero"`
+	// RotationRequired is set when a member leaves a group. Messages are
+	// refused until a remaining member rotates the chat key.
+	RotationRequired bool `bun:"rotation_required,notnull,default:false"`
 
 	Creator *User `bun:"rel:belongs-to,join:created_by=id"`
 }
@@ -77,6 +88,9 @@ type ChatMember struct {
 	Role     string     `bun:"role,notnull,default:'member'"`
 	JoinedAt time.Time  `bun:"joined_at,notnull"`
 	LeftAt   *time.Time `bun:"left_at,nullzero"`
+	// JoinedEpoch is the first epoch a member can read. Group members cannot
+	// read history sent before they joined.
+	JoinedEpoch int `bun:"joined_epoch,notnull,default:1"`
 
 	Chat *Chat `bun:"rel:belongs-to,join:chat_id=id"`
 	User *User `bun:"rel:belongs-to,join:user_id=id"`

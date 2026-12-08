@@ -37,6 +37,10 @@ func main() {
 		log.Fatal("block index initialization failed: ", err)
 	}
 
+	if err := ensureGroupSchema(ctx, db); err != nil {
+		log.Fatal("group schema initialization failed: ", err)
+	}
+
 	if err := ensureUserSearchIndex(ctx, db); err != nil {
 		log.Fatal("user search index initialization failed: ", err)
 	}
@@ -100,6 +104,9 @@ func main() {
 	protected.GET("/chats/:id/messages", chatsHandler.listMessages)
 	protected.POST("/chats/:id/messages", chatsHandler.sendMessage)
 
+	groupsHandler := newGroupsHandler(db, hub)
+	registerGroupRoutes(protected, groupsHandler)
+
 	addr := os.Getenv("HTTP_ADDR")
 	if addr == "" {
 		addr = ":8080"
@@ -116,6 +123,14 @@ func registerBlockRoutes(router *gin.RouterGroup, handler *blocksHandler) {
 	router.POST("/users/:id/block", handler.block)
 	router.GET("/blocks", handler.list)
 	router.DELETE("/blocks/:id", handler.unblock)
+}
+
+func registerGroupRoutes(router *gin.RouterGroup, handler *groupsHandler) {
+	router.POST("/groups", handler.create)
+	router.GET("/groups/:id", handler.get)
+	router.GET("/groups/:id/key", handler.getEpochKey)
+	router.GET("/groups/:id/messages", handler.listMessages)
+	router.POST("/groups/:id/messages", handler.sendMessage)
 }
 
 func clientOrigin() string {

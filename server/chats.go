@@ -64,6 +64,7 @@ type chatListRow struct {
 	LatestSignature      *string    `bun:"latest_signature"`
 	LatestClientTime     *time.Time `bun:"latest_client_timestamp"`
 	LatestServerSequence *int64     `bun:"latest_server_seq"`
+	SortTime             time.Time  `bun:"sort_time"`
 }
 
 type chatMessageResponse struct {
@@ -113,7 +114,8 @@ func (h *chatsHandler) list(c *gin.Context) {
 			latest.ciphertext AS latest_ciphertext, latest.nonce AS latest_nonce,
 			latest.signature AS latest_signature,
 			latest.client_timestamp AS latest_client_timestamp,
-			latest.server_seq AS latest_server_seq
+			latest.server_seq AS latest_server_seq,
+			COALESCE(latest.created_at, c.created_at) AS sort_time
 		FROM viewer
 		JOIN chats AS c ON TRUE
 		JOIN chat_members AS mine
@@ -137,9 +139,16 @@ func (h *chatsHandler) list(c *gin.Context) {
 		return
 	}
 
-	conversations := make([]gin.H, 0, len(rows))
+	groups, err := listGroupConversations(c.Request.Context(), h.db, userID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch conversations")
+		return
+	}
+
+	conversations := make([]sortableConversation, 0, len(rows)+len(groups))
 	for _, row := range rows {
 		item := gin.H{
+			"type":                    "direct",
 			"id":                      row.ID.String(),
 			"peer_id":                 row.PeerID.String(),
 			"peer_username":           row.PeerUsername,
@@ -147,6 +156,7 @@ func (h *chatsHandler) list(c *gin.Context) {
 			"peer_signing_public_key": row.PeerSigningPublicKey,
 			"current_epoch":           row.CurrentEpoch,
 			"interaction_status":      row.InteractionStatus,
+			"activity_at":             row.SortTime,
 		}
 		if row.LatestMessageID != nil {
 			item["latest_message"] = chatMessageResponse{
@@ -163,9 +173,23 @@ func (h *chatsHandler) list(c *gin.Context) {
 		} else {
 			item["latest_message"] = nil
 		}
-		conversations = append(conversations, item)
+		conversations = append(conversations, sortableConversation{item: item, sortTime: row.SortTime})
 	}
-	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
+	conversations = append(conversations, groups...)
+	// Most recent activity first; a stable sort keeps the query order for ties.
+	slices.SortStableFunc(conversations, func(a, b sortableConversation) int {
+		return b.sortTime.Compare(a.sortTime)
+	})
+	result := make([]gin.H, 0, len(conversations))
+	for _, conversation := range conversations {
+		result = append(result, conversation.item)
+	}
+	c.JSON(http.StatusOK, gin.H{"conversations": result})
+}
+
+type sortableConversation struct {
+	item     gin.H
+	sortTime time.Time
 }
 
 // POST /api/chats/direct
@@ -319,6 +343,11 @@ func (h *chatsHandler) getEpochKey(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not fetch conversation")
 		return
 	}
+	// Group keys go through /api/groups so that the history cutoff applies.
+	if chat.Type != "direct" {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
 	epoch := chat.CurrentEpoch
 	if rawEpoch := c.Query("epoch"); rawEpoch != "" {
 		requestedEpoch, err := strconv.Atoi(rawEpoch)
@@ -355,55 +384,9 @@ func (h *chatsHandler) listMessages(c *gin.Context) {
 		return
 	}
 
-	limit := 50
-	if rawLimit := c.Query("limit"); rawLimit != "" {
-		value, err := strconv.Atoi(rawLimit)
-		if err != nil || value < 1 || value > 100 {
-			respondError(c, http.StatusBadRequest, "invalid message limit")
-			return
-		}
-		limit = value
-	}
-	query := h.db.NewSelect().Model((*Message)(nil)).
-		Where("chat_id = ?", chatID).
-		Limit(int64(limit))
-	before, after := c.Query("before"), c.Query("after")
-	if before != "" && after != "" {
-		respondError(c, http.StatusBadRequest, "invalid message cursor")
+	results, ok := fetchMessagePage(c, h.db, chatID, 0)
+	if !ok {
 		return
-	}
-	// "after" pages forward from the client's newest message to catch up on what
-	// it missed; otherwise the newest messages are selected.
-	if after != "" {
-		sequence, err := strconv.ParseInt(after, 10, 64)
-		if err != nil || sequence < 1 {
-			respondError(c, http.StatusBadRequest, "invalid message cursor")
-			return
-		}
-		query = query.Where("server_seq > ?", sequence).Order("server_seq ASC")
-	} else {
-		query = query.Order("server_seq DESC")
-	}
-	if before != "" {
-		sequence, err := strconv.ParseInt(before, 10, 64)
-		if err != nil || sequence < 1 {
-			respondError(c, http.StatusBadRequest, "invalid message cursor")
-			return
-		}
-		query = query.Where("server_seq < ?", sequence)
-	}
-
-	var messages []Message
-	if err := query.Scan(ctx, &messages); err != nil {
-		respondError(c, http.StatusInternalServerError, "could not fetch messages")
-		return
-	}
-	if after == "" {
-		slices.Reverse(messages)
-	}
-	results := make([]chatMessageResponse, 0, len(messages))
-	for _, message := range messages {
-		results = append(results, messageResponse(message))
 	}
 	c.JSON(http.StatusOK, gin.H{"messages": results})
 }
@@ -415,29 +398,14 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var input encryptedMessageInput
-	if err := decodeEncryptedMessageRequest(c, &input); err != nil {
-		respondError(c, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	messageID, err := uuid.Parse(input.ID)
-	if err != nil || messageID == uuid.Nil {
-		respondError(c, http.StatusBadRequest, "invalid message id")
-		return
-	}
-	clientTimestamp, err := time.Parse(time.RFC3339Nano, input.ClientTimestamp)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "invalid client timestamp")
-		return
-	}
-	if err := validateEncryptedMessage(input); err != nil {
-		respondError(c, http.StatusBadRequest, err.Error())
+	input, messageID, clientTimestamp, ok := readEncryptedMessage(c)
+	if !ok {
 		return
 	}
 
 	ctx := c.Request.Context()
 	var peerID uuid.UUID
-	err = h.db.NewSelect().Model((*ChatMember)(nil)).
+	err := h.db.NewSelect().Model((*ChatMember)(nil)).
 		Column("user_id").
 		Where("chat_id = ? AND user_id <> ? AND left_at IS NULL", chatID, userID).
 		Scan(ctx, &peerID)
@@ -488,7 +456,8 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 	}
 
 	var chat Chat
-	if err := tx.NewSelect().Model(&chat).Where("id = ?", chatID).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&chat).Where("id = ?", chatID).For("UPDATE").Scan(ctx); err != nil ||
+		chat.Type != "direct" {
 		respondError(c, http.StatusNotFound, "conversation not found")
 		return
 	}
@@ -496,29 +465,8 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 		respondError(c, http.StatusConflict, "conversation key has changed; reload and try again")
 		return
 	}
-	var lastSequence int64
-	if err := tx.NewSelect().Model((*Message)(nil)).
-		ColumnExpr("COALESCE(MAX(server_seq), 0)").
-		Where("chat_id = ?", chatID).
-		Scan(ctx, &lastSequence); err != nil {
-		respondError(c, http.StatusInternalServerError, "could not order message")
-		return
-	}
-	message := &Message{
-		ID:              messageID,
-		ChatID:          chatID,
-		Epoch:           input.Epoch,
-		SenderID:        userID,
-		Type:            input.Type,
-		Ciphertext:      input.Ciphertext,
-		Nonce:           input.Nonce,
-		Signature:       input.Signature,
-		ClientTimestamp: clientTimestamp.UTC(),
-		ServerSeq:       lastSequence + 1,
-		CreatedAt:       time.Now().UTC(),
-	}
-	if _, err := tx.NewInsert().Model(message).Exec(ctx); err != nil {
-		respondError(c, http.StatusInternalServerError, "could not store encrypted message")
+	message, ok := insertEncryptedMessage(c, tx, chatID, userID, input, messageID, clientTimestamp)
+	if !ok {
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -529,6 +477,127 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 	// The sender is included so that their other tabs and devices stay in sync.
 	h.hub.publish(realtimeMessageEvent{Type: "message", ChatID: chatID.String(), Message: response}, peerID, userID)
 	c.JSON(http.StatusCreated, response)
+}
+
+// fetchMessagePage reads one page of a chat's messages using the limit, before
+// and after query parameters. Messages from epochs below minEpoch are left out;
+// pass 0 to include every epoch. It writes the error response itself.
+func fetchMessagePage(c *gin.Context, db bun.IDB, chatID uuid.UUID, minEpoch int) ([]chatMessageResponse, bool) {
+	ctx := c.Request.Context()
+	limit := 50
+	if rawLimit := c.Query("limit"); rawLimit != "" {
+		value, err := strconv.Atoi(rawLimit)
+		if err != nil || value < 1 || value > 100 {
+			respondError(c, http.StatusBadRequest, "invalid message limit")
+			return nil, false
+		}
+		limit = value
+	}
+	query := db.NewSelect().Model((*Message)(nil)).
+		Where("chat_id = ?", chatID).
+		Limit(int64(limit))
+	if minEpoch > 1 {
+		query = query.Where("epoch >= ?", minEpoch)
+	}
+	before, after := c.Query("before"), c.Query("after")
+	if before != "" && after != "" {
+		respondError(c, http.StatusBadRequest, "invalid message cursor")
+		return nil, false
+	}
+	// "after" pages forward from the client's newest message to catch up on what
+	// it missed; otherwise the newest messages are selected.
+	if after != "" {
+		sequence, err := strconv.ParseInt(after, 10, 64)
+		if err != nil || sequence < 1 {
+			respondError(c, http.StatusBadRequest, "invalid message cursor")
+			return nil, false
+		}
+		query = query.Where("server_seq > ?", sequence).Order("server_seq ASC")
+	} else {
+		query = query.Order("server_seq DESC")
+	}
+	if before != "" {
+		sequence, err := strconv.ParseInt(before, 10, 64)
+		if err != nil || sequence < 1 {
+			respondError(c, http.StatusBadRequest, "invalid message cursor")
+			return nil, false
+		}
+		query = query.Where("server_seq < ?", sequence)
+	}
+
+	var messages []Message
+	if err := query.Scan(ctx, &messages); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch messages")
+		return nil, false
+	}
+	if after == "" {
+		slices.Reverse(messages)
+	}
+	results := make([]chatMessageResponse, 0, len(messages))
+	for _, message := range messages {
+		results = append(results, messageResponse(message))
+	}
+	return results, true
+}
+
+// readEncryptedMessage decodes and validates a message-send request body. It
+// writes the error response itself.
+func readEncryptedMessage(c *gin.Context) (encryptedMessageInput, uuid.UUID, time.Time, bool) {
+	var input encryptedMessageInput
+	if err := decodeEncryptedMessageRequest(c, &input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return input, uuid.Nil, time.Time{}, false
+	}
+	messageID, err := uuid.Parse(input.ID)
+	if err != nil || messageID == uuid.Nil {
+		respondError(c, http.StatusBadRequest, "invalid message id")
+		return input, uuid.Nil, time.Time{}, false
+	}
+	clientTimestamp, err := time.Parse(time.RFC3339Nano, input.ClientTimestamp)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid client timestamp")
+		return input, uuid.Nil, time.Time{}, false
+	}
+	if err := validateEncryptedMessage(input); err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return input, uuid.Nil, time.Time{}, false
+	}
+	return input, messageID, clientTimestamp, true
+}
+
+// insertEncryptedMessage stores a message with the next server sequence number.
+// The caller must hold the chat row lock. It writes the error response itself.
+func insertEncryptedMessage(
+	c *gin.Context, tx bun.Tx, chatID, senderID uuid.UUID,
+	input encryptedMessageInput, messageID uuid.UUID, clientTimestamp time.Time,
+) (*Message, bool) {
+	ctx := c.Request.Context()
+	var lastSequence int64
+	if err := tx.NewSelect().Model((*Message)(nil)).
+		ColumnExpr("COALESCE(MAX(server_seq), 0)").
+		Where("chat_id = ?", chatID).
+		Scan(ctx, &lastSequence); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not order message")
+		return nil, false
+	}
+	message := &Message{
+		ID:              messageID,
+		ChatID:          chatID,
+		Epoch:           input.Epoch,
+		SenderID:        senderID,
+		Type:            input.Type,
+		Ciphertext:      input.Ciphertext,
+		Nonce:           input.Nonce,
+		Signature:       input.Signature,
+		ClientTimestamp: clientTimestamp.UTC(),
+		ServerSeq:       lastSequence + 1,
+		CreatedAt:       time.Now().UTC(),
+	}
+	if _, err := tx.NewInsert().Model(message).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not store encrypted message")
+		return nil, false
+	}
+	return message, true
 }
 
 func decodeEncryptedMessageRequest(c *gin.Context, input *encryptedMessageInput) error {
@@ -611,9 +680,12 @@ func validateEncryptedMessage(input encryptedMessageInput) error {
 	return nil
 }
 
+// requireMember checks that the user is an active member of a direct chat.
+// Group chats are served by the group endpoints, which apply the history cutoff.
 func (h *chatsHandler) requireMember(c *gin.Context, ctx context.Context, userID, chatID uuid.UUID) bool {
 	count, err := h.db.NewSelect().Model((*ChatMember)(nil)).
-		Where("chat_id = ? AND user_id = ? AND left_at IS NULL", chatID, userID).
+		Join("JOIN chats AS direct_chat ON direct_chat.id = chat_member.chat_id AND direct_chat.type = 'direct'").
+		Where("chat_member.chat_id = ? AND chat_member.user_id = ? AND chat_member.left_at IS NULL", chatID, userID).
 		Count(ctx)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "could not verify conversation membership")

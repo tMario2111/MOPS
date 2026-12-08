@@ -13,11 +13,20 @@ export interface RealtimeMessageEvent {
   message: EncryptedTextMessage & { server_seq: number };
 }
 
+/** A group's members, info or key epoch changed; reload it. */
+export interface RealtimeGroupChangedEvent {
+  type: 'group_changed';
+  chat_id: string;
+}
+
+export type RealtimeEvent = RealtimeMessageEvent | RealtimeGroupChangedEvent;
+
 export interface RealtimeHandlers {
   /** Called on every successful (re)connection; fetch anything missed here. */
   onConnected: () => void;
   onDisconnected: () => void;
   onMessage: (event: RealtimeMessageEvent) => void;
+  onGroupChanged?: (event: RealtimeGroupChangedEvent) => void;
   onSessionEnded: () => void;
 }
 
@@ -27,12 +36,18 @@ export function getRealtimeUrl(): string {
   return url.toString();
 }
 
-function parseEvent(data: unknown): RealtimeMessageEvent | null {
+function parseEvent(data: unknown): RealtimeEvent | null {
   if (typeof data !== 'string') {
     return null;
   }
   try {
     const event = JSON.parse(data) as Partial<RealtimeMessageEvent> | null;
+    if (
+      (event as { type?: unknown } | null)?.type === 'group_changed' &&
+      typeof event?.chat_id === 'string'
+    ) {
+      return { type: 'group_changed', chat_id: event.chat_id };
+    }
     if (
       event?.type === 'message' &&
       typeof event.chat_id === 'string' &&
@@ -70,8 +85,10 @@ export function connectRealtime(handlers: RealtimeHandlers): () => void {
     };
     socket.onmessage = (message: MessageEvent) => {
       const event = parseEvent(message.data);
-      if (event) {
+      if (event?.type === 'message') {
         handlers.onMessage(event);
+      } else if (event?.type === 'group_changed') {
+        handlers.onGroupChanged?.(event);
       }
     };
     socket.onclose = (close: CloseEvent) => {

@@ -7,6 +7,12 @@ import {
   SafetyNumberDialog,
   type VerificationContact,
 } from '../components/contact-verification';
+import { GroupCreateDialog, type GroupCandidate } from '../components/group-create-dialog';
+import {
+  GroupConversationPanel,
+  groupInitials,
+  type GroupMessageListener,
+} from '../components/group-conversation';
 import { Sidebar } from '../components/sidebar';
 import { ApiError, apiRequest } from '../lib/api';
 import { catchUpCursor, mergeConversations, mergeMessages } from '../lib/chat-sync';
@@ -22,6 +28,15 @@ import {
   type IdentityKeys,
 } from '../lib/contact-keys';
 import { clearActivePrivateKeys, getActivePrivateKeys } from '../lib/crypto-session';
+import { encryptGroupInfo, wrapGroupKey, type GroupInfo } from '../lib/group-crypto';
+import {
+  decryptGroupMessage,
+  loadGroup,
+  UNREADABLE_MESSAGE,
+  type GroupConversation,
+  type GroupListItem,
+  type GroupMessage,
+} from '../lib/groups';
 import {
   clearChatKey,
   createChatKey,
@@ -58,6 +73,7 @@ interface ChatMessage extends EncryptedTextMessage {
 type ChatInteractionStatus = 'allowed' | 'blocked_by_you' | 'blocked_you' | 'not_friends';
 
 interface ChatConversation {
+  type?: 'direct';
   id: string;
   peer_id: string;
   peer_username: string;
@@ -66,6 +82,7 @@ interface ChatConversation {
   current_epoch: number;
   interaction_status: ChatInteractionStatus;
   latest_message: ChatMessage | null;
+  activity_at?: string;
   preview: string;
 }
 
@@ -75,7 +92,26 @@ type ChatConversationIdentity = Pick<
 >;
 
 interface ChatListResponse {
-  conversations: Omit<ChatConversation, 'preview'>[];
+  conversations: Array<Omit<ChatConversation, 'preview'> | GroupListItem>;
+}
+
+interface ConversationLists {
+  direct: ChatConversation[];
+  groups: GroupConversation[];
+}
+
+function isGroupItem(item: ChatListResponse['conversations'][number]): item is GroupListItem {
+  return item.type === 'group';
+}
+
+/** When a conversation was last active, for ordering direct chats and groups together. */
+function activityOf(conversation: {
+  latest_message: { client_timestamp: string } | null;
+  activity_at?: string;
+}): string {
+  const latest = conversation.latest_message?.client_timestamp;
+  const activity = conversation.activity_at ?? '';
+  return latest && latest > activity ? latest : activity;
 }
 
 interface ChatKeyResponse {
@@ -180,12 +216,9 @@ async function renderMessage(
 }
 
 /** Updates a conversation's preview and moves it to the top if the message is newer. */
-function withLatestMessage(
-  conversations: ChatConversation[],
-  chatID: string,
-  message: ChatMessage,
-  preview: string
-): ChatConversation[] {
+function withLatestMessage<
+  T extends { id: string; latest_message: ChatMessage | null; preview: string },
+>(conversations: T[], chatID: string, message: ChatMessage, preview: string): T[] {
   const target = conversations.find((conversation) => conversation.id === chatID);
   if (!target || message.server_seq <= (target.latest_message?.server_seq ?? 0)) {
     return conversations;
@@ -196,11 +229,68 @@ function withLatestMessage(
   ];
 }
 
+/**
+ * Applies a freshly loaded group list. Groups the user is no longer in drop
+ * out; a newer message delivered while loading is kept.
+ */
+function mergeGroups(
+  current: GroupConversation[],
+  loaded: GroupConversation[]
+): GroupConversation[] {
+  const currentByID = new Map(current.map((group) => [group.id, group]));
+  return loaded.map((group) => {
+    const known = currentByID.get(group.id);
+    return known &&
+      (known.latest_message?.server_seq ?? 0) > (group.latest_message?.server_seq ?? 0)
+      ? { ...group, latest_message: known.latest_message, preview: known.preview }
+      : group;
+  });
+}
+
+type ListEntry =
+  { kind: 'direct'; conversation: ChatConversation } | { kind: 'group'; group: GroupConversation };
+
+/** Direct chats and groups together, most recently active first. */
+function listEntries(direct: ChatConversation[], groups: GroupConversation[]): ListEntry[] {
+  const entries: ListEntry[] = [
+    ...direct.map((conversation) => ({ kind: 'direct' as const, conversation })),
+    ...groups.map((group) => ({ kind: 'group' as const, group })),
+  ];
+  const activity = (entry: ListEntry) =>
+    activityOf(entry.kind === 'direct' ? entry.conversation : entry.group);
+  // A stable sort keeps the server's order for entries without timestamps.
+  return entries.sort((a, b) =>
+    activity(a) < activity(b) ? 1 : activity(a) > activity(b) ? -1 : 0
+  );
+}
+
+function entryID(entry: ListEntry): string {
+  return entry.kind === 'direct' ? entry.conversation.id : entry.group.id;
+}
+
 function friendContacts(friends: Friend[]): Array<{ id: string; keys: IdentityKeys }> {
   return friends.map((friend) => ({
     id: friend.id,
     keys: { public_key: friend.public_key, signing_public_key: friend.signing_public_key },
   }));
+}
+
+function groupContacts(
+  groups: GroupConversation[],
+  selfID: string
+): Array<{ id: string; keys: IdentityKeys }> {
+  return groups.flatMap((group) =>
+    group.members
+      .filter((member) => member.id !== selfID)
+      .map((member) => ({
+        id: member.id,
+        keys: { public_key: member.public_key, signing_public_key: member.signing_public_key },
+      }))
+  );
+}
+
+function listContacts(lists: ConversationLists, selfID: string) {
+  return [...conversationContacts(lists.direct), ...groupContacts(lists.groups, selfID)];
 }
 
 function conversationContacts(
@@ -220,29 +310,81 @@ async function loadConversationList(
   accountKeys: AccountPublicKeys,
   accountPrivateKey: Uint8Array,
   keyCache: Map<string, Uint8Array>
-): Promise<ChatConversation[]> {
+): Promise<ConversationLists> {
   const response = await apiRequest<ChatListResponse>('/api/chats', { method: 'GET' });
-  return Promise.all(
-    response.conversations.map(async (conversation) => {
-      let preview = 'No messages yet';
-      if (conversation.latest_message) {
-        try {
-          preview = await decryptMessage(
-            conversation.latest_message,
-            conversation,
-            user,
-            accountKeys.signing_public_key,
-            accountKeys.public_key,
-            accountPrivateKey,
-            keyCache
-          );
-        } catch {
-          preview = 'Unable to verify or decrypt this message';
-        }
-      }
-      return { ...conversation, preview };
-    })
+  const viewer = {
+    id: user.id,
+    public_key: accountKeys.public_key,
+    signing_public_key: accountKeys.signing_public_key,
+  };
+  const groupsPromise = Promise.all(
+    response.conversations
+      .filter(isGroupItem)
+      .map((item) => loadGroup(item, viewer, accountPrivateKey, keyCache))
   );
+  const directPromise = Promise.all(
+    response.conversations
+      .filter((item) => !isGroupItem(item))
+      .map(async (conversation) => {
+        let preview = 'No messages yet';
+        if (conversation.latest_message) {
+          try {
+            preview = await decryptMessage(
+              conversation.latest_message,
+              conversation,
+              user,
+              accountKeys.signing_public_key,
+              accountKeys.public_key,
+              accountPrivateKey,
+              keyCache
+            );
+          } catch {
+            preview = 'Unable to verify or decrypt this message';
+          }
+        }
+        return { ...conversation, preview };
+      })
+  );
+  const [direct, groups] = await Promise.all([directPromise, groupsPromise]);
+  return { direct, groups };
+}
+
+async function createGroup(
+  info: GroupInfo,
+  members: Array<{ id: string; public_key: string }>,
+  user: CurrentUser,
+  accountKeys: AccountPublicKeys,
+  signingPrivateKey: Uint8Array,
+  keyCache: Map<string, Uint8Array>
+): Promise<string> {
+  const chatID = crypto.randomUUID();
+  const chatKey = await createChatKey();
+  let keepKey = false;
+  try {
+    const [encryptedInfo, wrappedKeys] = await Promise.all([
+      encryptGroupInfo(info, chatID, 1, user.id, chatKey, signingPrivateKey),
+      wrapGroupKey(chatKey, [{ id: user.id, public_key: accountKeys.public_key }, ...members]),
+    ]);
+    const result = await apiRequest<{ id: string }>('/api/groups', {
+      body: {
+        chat_id: chatID,
+        member_ids: members.map((member) => member.id),
+        wrapped_keys: wrappedKeys,
+        info: {
+          ciphertext: encryptedInfo.ciphertext,
+          nonce: encryptedInfo.nonce,
+          signature: encryptedInfo.signature,
+        },
+      },
+    });
+    keyCache.set(`${result.id}:1`, chatKey);
+    keepKey = true;
+    return result.id;
+  } finally {
+    if (!keepKey) {
+      clearChatKey(chatKey);
+    }
+  }
 }
 
 async function openDirectConversation(
@@ -293,6 +435,10 @@ export default function Chat() {
   const [accountKeys, setAccountKeys] = useState<AccountPublicKeys | null>(null);
   const [friends, setFriends] = useState<Friend[]>([]);
   const [conversations, setConversations] = useState<ChatConversation[]>([]);
+  const [groups, setGroups] = useState<GroupConversation[]>([]);
+  const [isCreatingGroup, setIsCreatingGroup] = useState(false);
+  // Changes whenever group history may have moved on without a live message.
+  const [groupReloadToken, setGroupReloadToken] = useState(0);
   const [selectedConversationID, setSelectedConversationID] = useState<string | null>(null);
   const [messages, setMessages] = useState<RenderedMessage[]>([]);
   const [draft, setDraft] = useState('');
@@ -310,8 +456,12 @@ export default function Chat() {
   const contactKeysRef = useRef<ContactKeyRecords | null>(null);
   const userIDRef = useRef<string | null>(null);
   const conversationsRef = useRef<ChatConversation[]>([]);
+  const groupsRef = useRef<GroupConversation[]>([]);
+  const groupListeners = useRef(new Map<string, Set<GroupMessageListener>>());
   const messagesRef = useRef<RenderedMessage[]>([]);
-  const keyCache = useRef(new Map<string, Uint8Array>());
+  // Unwrapped chat keys by `chatID:epoch`; the panel for groups shares them.
+  const [chatKeys] = useState(() => new Map<string, Uint8Array>());
+  const keyCache = useRef(chatKeys);
   const openingFriendID = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const selectedConversationIDRef = useRef<string | null>(null);
@@ -321,6 +471,9 @@ export default function Chat() {
   const selectedConversation = conversations.find(
     (conversation) => conversation.id === (selectedConversationID ?? urlConversationID)
   );
+  const selectedGroup = selectedConversation
+    ? undefined
+    : groups.find((group) => group.id === selectedConversationID);
   const selectedID = selectedConversation?.id;
   const selectedPeerID = selectedConversation?.peer_id;
   const selectedPeerSigningKey = selectedConversation?.peer_signing_public_key;
@@ -351,6 +504,17 @@ export default function Chat() {
       },
     });
   }
+  for (const group of groups) {
+    for (const member of group.members) {
+      if (member.id !== user?.id && !contactsByID.has(member.id)) {
+        contactsByID.set(member.id, {
+          id: member.id,
+          username: member.username,
+          keys: { public_key: member.public_key, signing_public_key: member.signing_public_key },
+        });
+      }
+    }
+  }
   const keyStatusOf = (contact: VerificationContact | undefined) =>
     contact && contactKeys ? contactKeyStatus(contactKeys, contact.id, contact.keys) : null;
   const selectedContact = selectedPeerID ? contactsByID.get(selectedPeerID) : undefined;
@@ -371,11 +535,44 @@ export default function Chat() {
     !selectedConversation && friendIDFromURL ? contactsByID.get(friendIDFromURL) : undefined;
   const pendingFriendKeyStatus = keyStatusOf(pendingFriend);
   const verifyingContact = verifyingContactID ? contactsByID.get(verifyingContactID) : undefined;
-  const filteredConversations = conversations.filter((conversation) =>
-    `${conversation.peer_username} ${conversation.preview}`
+  const allEntries = listEntries(conversations, groups);
+  const filteredEntries = allEntries.filter((entry) =>
+    (entry.kind === 'direct'
+      ? `${entry.conversation.peer_username} ${entry.conversation.preview}`
+      : `${entry.group.name} ${entry.group.preview}`
+    )
       .toLowerCase()
       .includes(conversationQuery.trim().toLowerCase())
   );
+  // Group members whose keys changed since this device accepted them.
+  const selectedGroupChanged = selectedGroup
+    ? selectedGroup.members
+        .filter((member) => member.id !== user?.id)
+        .map((member) => contactsByID.get(member.id))
+        .filter(
+          (contact): contact is VerificationContact =>
+            contact !== undefined && keyStatusOf(contact) === 'changed'
+        )
+    : [];
+  const groupCandidates: GroupCandidate[] = friends.map((friend) => {
+    const status = keyStatusOf(contactsByID.get(friend.id));
+    return {
+      id: friend.id,
+      username: friend.username,
+      selectable: status === 'verified' || status === 'unverified',
+    };
+  });
+
+  const subscribeToGroup = useCallback((chatID: string, listener: GroupMessageListener) => {
+    const listeners = groupListeners.current;
+    const set = listeners.get(chatID) ?? new Set<GroupMessageListener>();
+    set.add(listener);
+    listeners.set(chatID, set);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) listeners.delete(chatID);
+    };
+  }, []);
 
   // Saves the accepted keys; the refs let async callbacks use the latest values.
   const commitContactKeys = useCallback((records: ContactKeyRecords) => {
@@ -462,7 +659,7 @@ export default function Chat() {
         userIDRef.current = currentUser.id;
         const remembered = rememberNewContacts(acceptedKeys, [
           ...friendContacts(friendsResult.friends || []),
-          ...conversationContacts(loadedConversations),
+          ...listContacts(loadedConversations, currentUser.id),
         ]);
         if (remembered === acceptedKeys) {
           contactKeysRef.current = acceptedKeys;
@@ -473,10 +670,12 @@ export default function Chat() {
         setUser(currentUser);
         setAccountKeys(ownKeys);
         setFriends(friendsResult.friends || []);
-        setConversations(loadedConversations);
+        setConversations(loadedConversations.direct);
+        setGroups(loadedConversations.groups);
         if (!initialFriendID.current) {
-          selectedConversationIDRef.current = loadedConversations[0]?.id ?? null;
-          setSelectedConversationID(loadedConversations[0]?.id ?? null);
+          const first = listEntries(loadedConversations.direct, loadedConversations.groups)[0];
+          selectedConversationIDRef.current = first ? entryID(first) : null;
+          setSelectedConversationID(first ? entryID(first) : null);
         }
       } catch (loadError) {
         if (loadError instanceof ApiError && loadError.status === 401) {
@@ -514,8 +713,9 @@ export default function Chat() {
 
   useEffect(() => {
     conversationsRef.current = conversations;
+    groupsRef.current = groups;
     messagesRef.current = messages;
-  }, [conversations, messages]);
+  }, [conversations, groups, messages]);
 
   function setContactVerification(contact: VerificationContact, verified: boolean) {
     const current = contactKeysRef.current;
@@ -577,8 +777,9 @@ export default function Chat() {
           privateKeys.x25519PrivateKey,
           keyCache.current
         );
-        rememberContacts(conversationContacts(refreshed));
-        setConversations(refreshed);
+        rememberContacts(listContacts(refreshed, user.id));
+        setConversations(refreshed.direct);
+        setGroups((current) => mergeGroups(current, refreshed.groups));
         selectedConversationIDRef.current = conversationID;
         setSelectedConversationID(conversationID);
         setError(null);
@@ -705,8 +906,9 @@ export default function Chat() {
     async function refreshConversations(privateKey: Uint8Array) {
       const loaded = await loadConversationList(currentUser, ownKeys, privateKey, keyCache.current);
       if (active) {
-        rememberContacts(conversationContacts(loaded));
-        setConversations((current) => mergeConversations(current, loaded));
+        rememberContacts(listContacts(loaded, currentUser.id));
+        setConversations((current) => mergeConversations(current, loaded.direct));
+        setGroups((current) => mergeGroups(current, loaded.groups));
       }
       return loaded;
     }
@@ -719,7 +921,10 @@ export default function Chat() {
         return;
       }
       const loaded = await refreshConversations(privateKeys.x25519PrivateKey);
-      const conversation = loaded.find((item) => item.id === selectedConversationIDRef.current);
+      setGroupReloadToken((token) => token + 1);
+      const conversation = loaded.direct.find(
+        (item) => item.id === selectedConversationIDRef.current
+      );
       if (!conversation) {
         return;
       }
@@ -760,11 +965,17 @@ export default function Chat() {
         return;
       }
       // A friend's first message arrives for a conversation not listed yet.
-      const conversation =
-        conversationsRef.current.find((item) => item.id === chatID) ??
-        (await refreshConversations(privateKeys.x25519PrivateKey)).find(
-          (item) => item.id === chatID
-        );
+      let conversation = conversationsRef.current.find((item) => item.id === chatID);
+      let group = groupsRef.current.find((item) => item.id === chatID);
+      if (!conversation && !group) {
+        const loaded = await refreshConversations(privateKeys.x25519PrivateKey);
+        conversation = loaded.direct.find((item) => item.id === chatID);
+        group = loaded.groups.find((item) => item.id === chatID);
+      }
+      if (group) {
+        await receiveGroupMessage(group, message, privateKeys.x25519PrivateKey);
+        return;
+      }
       if (!conversation) {
         return;
       }
@@ -785,6 +996,46 @@ export default function Chat() {
       setConversations((current) => withLatestMessage(current, chatID, message, rendered.text));
     }
 
+    async function receiveGroupMessage(
+      group: GroupConversation,
+      message: GroupMessage,
+      privateKey: Uint8Array
+    ) {
+      for (const listener of groupListeners.current.get(group.id) ?? []) {
+        listener(message);
+      }
+      let preview: string;
+      try {
+        preview = await decryptGroupMessage(
+          message,
+          group,
+          {
+            id: currentUser.id,
+            public_key: ownKeys.public_key,
+            signing_public_key: ownKeys.signing_public_key,
+          },
+          privateKey,
+          keyCache.current
+        );
+      } catch {
+        preview = UNREADABLE_MESSAGE;
+      }
+      if (active) {
+        setGroups((current) => withLatestMessage(current, group.id, message, preview));
+      }
+    }
+
+    async function groupChanged() {
+      const privateKeys = getActivePrivateKeys();
+      if (!privateKeys) {
+        return;
+      }
+      await refreshConversations(privateKeys.x25519PrivateKey);
+      if (active) {
+        setGroupReloadToken((token) => token + 1);
+      }
+    }
+
     const disconnect = connectRealtime({
       onConnected: () => {
         setIsReconnecting(false);
@@ -792,6 +1043,7 @@ export default function Chat() {
       },
       onDisconnected: () => setIsReconnecting(true),
       onMessage: (event) => void receive(event).catch(handleError),
+      onGroupChanged: () => void groupChanged().catch(handleError),
       onSessionEnded: leaveToLogin,
     });
     return () => {
@@ -885,7 +1137,8 @@ export default function Chat() {
         try {
           const response = await apiRequest<ChatListResponse>('/api/chats', { method: 'GET' });
           const refreshed = response.conversations.find(
-            (conversation) => conversation.id === sourceConversationID
+            (conversation): conversation is Omit<ChatConversation, 'preview'> =>
+              !isGroupItem(conversation) && conversation.id === sourceConversationID
           );
           const interactionStatus = refreshed?.interaction_status ?? 'not_friends';
           setConversations((current) =>
@@ -914,6 +1167,74 @@ export default function Chat() {
     }
   }
 
+  function leaveToLogin() {
+    clearActivePrivateKeys();
+    void navigate('/login', { replace: true });
+  }
+
+  /** Reloads every conversation, e.g. after a group changed under the user. */
+  async function reloadLists() {
+    const privateKeys = getActivePrivateKeys();
+    if (!user || !accountKeys || !privateKeys) {
+      leaveToLogin();
+      return;
+    }
+    try {
+      const loaded = await loadConversationList(
+        user,
+        accountKeys,
+        privateKeys.x25519PrivateKey,
+        keyCache.current
+      );
+      rememberContacts(listContacts(loaded, user.id));
+      setConversations((current) => mergeConversations(current, loaded.direct));
+      setGroups((current) => mergeGroups(current, loaded.groups));
+      setGroupReloadToken((token) => token + 1);
+    } catch (reloadError) {
+      if (reloadError instanceof ApiError && reloadError.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      setError(reloadError instanceof Error ? reloadError.message : 'Could not reload groups.');
+    }
+  }
+
+  async function handleCreateGroup(info: GroupInfo, memberIDs: string[]) {
+    const privateKeys = getActivePrivateKeys();
+    if (!user || !accountKeys || !privateKeys) {
+      leaveToLogin();
+      return;
+    }
+    const members = memberIDs.map((id) => {
+      const contact = contactsByID.get(id);
+      const status = keyStatusOf(contact);
+      if (!contact || (status !== 'verified' && status !== 'unverified')) {
+        throw new Error('Accept the new keys of every member before creating the group.');
+      }
+      return { id, public_key: contact.keys.public_key };
+    });
+    try {
+      const groupID = await createGroup(
+        info,
+        members,
+        user,
+        accountKeys,
+        privateKeys.ed25519PrivateKey,
+        keyCache.current
+      );
+      await reloadLists();
+      selectedConversationIDRef.current = groupID;
+      setSelectedConversationID(groupID);
+      setIsCreatingGroup(false);
+    } catch (createError) {
+      if (createError instanceof ApiError && createError.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      throw createError;
+    }
+  }
+
   function handleMessageKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
@@ -930,7 +1251,7 @@ export default function Chat() {
         <section className="mx-auto flex min-h-0 w-full max-w-[1440px] overflow-hidden rounded-xl border border-line bg-card shadow-card">
           <aside
             className={`chat-list-panel w-full shrink-0 border-r border-line sm:w-[300px] lg:w-[344px] ${
-              selectedConversation ? 'hidden sm:flex' : 'flex'
+              selectedConversation || selectedGroup ? 'hidden sm:flex' : 'flex'
             } flex-col`}
             aria-label="Conversations"
           >
@@ -942,20 +1263,31 @@ export default function Chat() {
                 <div className="flex items-center gap-2">
                   <h1 className="text-2xl font-semibold tracking-tight">Chats</h1>
                   <span className="rounded-md bg-field px-1.5 py-0.5 text-[10px] text-muted">
-                    {conversations.length.toString().padStart(2, '0')}
+                    {allEntries.length.toString().padStart(2, '0')}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void navigate('/friends')}
-                  className="flex size-8 items-center justify-center rounded-lg border border-line text-muted transition hover:bg-field hover:text-fg"
-                  aria-label="Find a friend to start a conversation"
-                  title="Find a friend to start a conversation"
-                >
-                  <PlusIcon />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsCreatingGroup(true)}
+                    className="flex h-8 items-center justify-center rounded-lg border border-line px-2.5 text-[11px] text-muted transition hover:bg-field hover:text-fg"
+                    aria-label="New group"
+                    title="New group"
+                  >
+                    New group
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void navigate('/friends')}
+                    className="flex size-8 items-center justify-center rounded-lg border border-line text-muted transition hover:bg-field hover:text-fg"
+                    aria-label="Find a friend to start a conversation"
+                    title="Find a friend to start a conversation"
+                  >
+                    <PlusIcon />
+                  </button>
+                </div>
               </div>
-              <p className="mt-1 text-xs text-muted">Your one-to-one conversations</p>
+              <p className="mt-1 text-xs text-muted">Your conversations and groups</p>
               {isReconnecting && (
                 <p className="mt-1 text-[11px] text-danger" role="status">
                   Reconnecting… new messages may be delayed.
@@ -994,52 +1326,96 @@ export default function Chat() {
             <div className="flex-1 overflow-y-auto px-2 py-3">
               {isLoading ? (
                 <p className="px-3 py-5 text-sm text-muted">Loading conversations...</p>
-              ) : conversations.length === 0 ? (
+              ) : allEntries.length === 0 ? (
                 <p className="px-3 py-5 text-sm text-muted">
                   No conversations yet. Open a chat from your friends list.
                 </p>
-              ) : filteredConversations.length === 0 ? (
+              ) : filteredEntries.length === 0 ? (
                 <p className="px-3 py-5 text-sm text-muted">No conversations match your search.</p>
               ) : (
                 <ul className="space-y-1">
-                  {filteredConversations.map((conversation) => (
-                    <li key={conversation.id}>
-                      <button
-                        type="button"
-                        aria-pressed={
-                          (selectedConversationID ?? urlConversationID) === conversation.id
-                        }
-                        onClick={() => {
-                          setError(null);
-                          setSearchParams({}, { replace: true });
-                          selectedConversationIDRef.current = conversation.id;
-                          setSelectedConversationID(conversation.id);
-                        }}
-                        className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition ${
-                          (selectedConversationID ?? urlConversationID) === conversation.id
-                            ? 'bg-accent-soft'
-                            : 'hover:bg-field/70'
-                        }`}
-                      >
-                        <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
-                          {conversation.peer_username.slice(0, 2).toUpperCase()}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-sm font-medium">
-                            {conversation.peer_username}
+                  {filteredEntries.map((entry) =>
+                    entry.kind === 'group' ? (
+                      <li key={entry.group.id}>
+                        <button
+                          type="button"
+                          aria-pressed={selectedConversationID === entry.group.id}
+                          onClick={() => {
+                            setError(null);
+                            setSearchParams({}, { replace: true });
+                            selectedConversationIDRef.current = entry.group.id;
+                            setSelectedConversationID(entry.group.id);
+                          }}
+                          className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition ${
+                            selectedConversationID === entry.group.id
+                              ? 'bg-accent-soft'
+                              : 'hover:bg-field/70'
+                          }`}
+                        >
+                          <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-xs font-semibold text-accent">
+                            {groupInitials(entry.group.name)}
                           </span>
-                          <span className="mt-1 block truncate text-[11px] text-muted">
-                            {conversation.preview}
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1.5">
+                              <span className="truncate text-sm font-medium">
+                                {entry.group.name}
+                              </span>
+                              <span className="shrink-0 rounded bg-field px-1 text-[9px] text-muted">
+                                {entry.group.member_count}
+                              </span>
+                            </span>
+                            <span className="mt-1 block truncate text-[11px] text-muted">
+                              {entry.group.preview}
+                            </span>
                           </span>
-                        </span>
-                        {conversation.latest_message && (
-                          <time className="self-start pt-0.5 text-[9px] text-muted">
-                            {formatConversationTime(conversation.latest_message.client_timestamp)}
-                          </time>
-                        )}
-                      </button>
-                    </li>
-                  ))}
+                          {entry.group.latest_message && (
+                            <time className="self-start pt-0.5 text-[9px] text-muted">
+                              {formatConversationTime(entry.group.latest_message.client_timestamp)}
+                            </time>
+                          )}
+                        </button>
+                      </li>
+                    ) : (
+                      <li key={entry.conversation.id}>
+                        <button
+                          type="button"
+                          aria-pressed={
+                            (selectedConversationID ?? urlConversationID) === entry.conversation.id
+                          }
+                          onClick={() => {
+                            setError(null);
+                            setSearchParams({}, { replace: true });
+                            selectedConversationIDRef.current = entry.conversation.id;
+                            setSelectedConversationID(entry.conversation.id);
+                          }}
+                          className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition ${
+                            (selectedConversationID ?? urlConversationID) === entry.conversation.id
+                              ? 'bg-accent-soft'
+                              : 'hover:bg-field/70'
+                          }`}
+                        >
+                          <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
+                            {entry.conversation.peer_username.slice(0, 2).toUpperCase()}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-medium">
+                              {entry.conversation.peer_username}
+                            </span>
+                            <span className="mt-1 block truncate text-[11px] text-muted">
+                              {entry.conversation.preview}
+                            </span>
+                          </span>
+                          {entry.conversation.latest_message && (
+                            <time className="self-start pt-0.5 text-[9px] text-muted">
+                              {formatConversationTime(
+                                entry.conversation.latest_message.client_timestamp
+                              )}
+                            </time>
+                          )}
+                        </button>
+                      </li>
+                    )
+                  )}
                 </ul>
               )}
             </div>
@@ -1051,7 +1427,7 @@ export default function Chat() {
 
           <div
             className={`chat-conversation-panel min-w-0 flex-1 flex-col ${
-              selectedConversation ? 'flex' : 'hidden sm:flex'
+              selectedConversation || selectedGroup ? 'flex' : 'hidden sm:flex'
             }`}
           >
             {selectedConversation ? (
@@ -1287,6 +1663,40 @@ export default function Chat() {
                   </form>
                 </footer>
               </>
+            ) : selectedGroup && user && accountKeys ? (
+              <GroupConversationPanel
+                key={selectedGroup.id}
+                group={selectedGroup}
+                viewer={{
+                  id: user.id,
+                  public_key: accountKeys.public_key,
+                  signing_public_key: accountKeys.signing_public_key,
+                }}
+                keyCache={chatKeys}
+                subscribe={subscribeToGroup}
+                reloadToken={groupReloadToken}
+                canSend={selectedGroupChanged.length === 0 && !selectedGroup.rotation_required}
+                notice={
+                  selectedGroupChanged[0] ? (
+                    <KeyChangedNotice
+                      username={selectedGroupChanged[0].username}
+                      onReview={() => setVerifyingContactID(selectedGroupChanged[0].id)}
+                      onAccept={() => setContactVerification(selectedGroupChanged[0], false)}
+                    />
+                  ) : null
+                }
+                onBack={() => {
+                  selectedConversationIDRef.current = null;
+                  setSelectedConversationID(null);
+                }}
+                onSent={(message, text) =>
+                  setGroups((current) =>
+                    withLatestMessage(current, selectedGroup.id, message, text)
+                  )
+                }
+                onStale={() => void reloadLists()}
+                onUnauthorized={leaveToLogin}
+              />
             ) : pendingFriend && pendingFriendKeyStatus === 'changed' ? (
               <div className="flex flex-1 items-center justify-center p-8">
                 <KeyChangedNotice
@@ -1311,6 +1721,13 @@ export default function Chat() {
           </div>
         </section>
       </div>
+      {isCreatingGroup && (
+        <GroupCreateDialog
+          candidates={groupCandidates}
+          onCreate={handleCreateGroup}
+          onClose={() => setIsCreatingGroup(false)}
+        />
+      )}
       {verifyingContact && user && accountKeys && contactKeys && (
         <SafetyNumberDialog
           key={`${verifyingContact.id}:${verifyingContact.keys.public_key}:${verifyingContact.keys.signing_public_key}`}
