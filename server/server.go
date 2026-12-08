@@ -33,6 +33,10 @@ func main() {
 		log.Fatal("database schema initialization failed: ", err)
 	}
 
+	if err := ensureBlockUniqueIndex(ctx, db); err != nil {
+		log.Fatal("block index initialization failed: ", err)
+	}
+
 	if err := ensureUserSearchIndex(ctx, db); err != nil {
 		log.Fatal("user search index initialization failed: ", err)
 	}
@@ -64,12 +68,14 @@ func main() {
 	router.POST("/api/auth/login/totp", auth.loginTOTP)
 
 	friendsHandler := newFriendsHandler(db)
+	blocksHandler := newBlocksHandler(db)
 
 	protected := router.Group("/api")
 	protected.Use(requireSession(state))
 
 	usersHandler := newUsersHandler(db)
 	protected.GET("/users/search", usersHandler.search)
+	registerBlockRoutes(protected, blocksHandler)
 
 	protected.GET("/auth/me", auth.currentUser)
 	protected.POST("/auth/logout", auth.logout)
@@ -104,6 +110,12 @@ func main() {
 		log.Fatal("HTTP server failed: ", err)
 	}
 
+}
+
+func registerBlockRoutes(router *gin.RouterGroup, handler *blocksHandler) {
+	router.POST("/users/:id/block", handler.block)
+	router.GET("/blocks", handler.list)
+	router.DELETE("/blocks/:id", handler.unblock)
 }
 
 func clientOrigin() string {

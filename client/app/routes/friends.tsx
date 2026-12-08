@@ -28,6 +28,12 @@ interface FriendRequest {
   is_incoming: boolean;
 }
 
+interface BlockedUser {
+  id: string;
+  username: string;
+  blocked_at: string;
+}
+
 export function meta() {
   return [{ title: 'Friends' }, { name: 'description', content: 'Your people and connections' }];
 }
@@ -35,9 +41,10 @@ export function meta() {
 export default function Friends() {
   const navigate = useNavigate();
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
-  const [activeTab, setActiveTab] = useState<'all' | 'requests'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'requests' | 'blocked'>('all');
   const [friends, setFriends] = useState<Friend[]>([]);
   const [requests, setRequests] = useState<FriendRequest[]>([]);
+  const [blockedUsers, setBlockedUsers] = useState<BlockedUser[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [friendQuery, setFriendQuery] = useState('');
   const [removingFriendID, setRemovingFriendID] = useState<string | null>(null);
@@ -51,18 +58,26 @@ export default function Friends() {
   const [searchKey, setSearchKey] = useState<number>(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [blockTarget, setBlockTarget] = useState<{ id: string; username: string } | null>(null);
+  const [blockError, setBlockError] = useState<string | null>(null);
+  const [blockSuccess, setBlockSuccess] = useState<string | null>(null);
+  const [isBlocking, setIsBlocking] = useState(false);
+  const [unblockingID, setUnblockingID] = useState<string | null>(null);
+  const [blockedError, setBlockedError] = useState<string | null>(null);
 
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const [userRes, friendsRes, requestsRes] = await Promise.all([
+        const [userRes, friendsRes, requestsRes, blockedRes] = await Promise.all([
           apiRequest<CurrentUser>('/api/auth/me', { method: 'GET' }),
           apiRequest<{ friends: Friend[] }>('/api/friends', { method: 'GET' }),
           apiRequest<{ requests: FriendRequest[] }>('/api/friends/requests', { method: 'GET' }),
+          apiRequest<{ blocked_users: BlockedUser[] }>('/api/blocks', { method: 'GET' }),
         ]);
         setCurrentUser(userRes);
         setFriends(friendsRes.friends || []);
         setRequests(requestsRes.requests || []);
+        setBlockedUsers(blockedRes.blocked_users || []);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           clearActivePrivateKeys();
@@ -79,12 +94,14 @@ export default function Friends() {
   }, [navigate]);
 
   const refreshFriendsData = async () => {
-    const [friendsRes, requestsRes] = await Promise.all([
+    const [friendsRes, requestsRes, blockedRes] = await Promise.all([
       apiRequest<{ friends: Friend[] }>('/api/friends', { method: 'GET' }),
       apiRequest<{ requests: FriendRequest[] }>('/api/friends/requests', { method: 'GET' }),
+      apiRequest<{ blocked_users: BlockedUser[] }>('/api/blocks', { method: 'GET' }),
     ]);
     setFriends(friendsRes.friends || []);
     setRequests(requestsRes.requests || []);
+    setBlockedUsers(blockedRes.blocked_users || []);
   };
 
   const handleSendRequest = async (user: UserSearchResult) => {
@@ -148,6 +165,57 @@ export default function Friends() {
     }
   };
 
+  const handleBlockUser = async () => {
+    if (!blockTarget || isBlocking) return;
+    setBlockError(null);
+    setBlockSuccess(null);
+    setIsBlocking(true);
+    try {
+      await apiRequest(`/api/users/${encodeURIComponent(blockTarget.id)}/block`);
+      setFriends((current) => current.filter((friend) => friend.id !== blockTarget.id));
+      setRequests((current) =>
+        current.filter((request) => request.from_user_id !== blockTarget.id)
+      );
+      setBlockedUsers((current) =>
+        current.some((item) => item.id === blockTarget.id)
+          ? current
+          : [...current, { ...blockTarget, blocked_at: new Date().toISOString() }].sort((a, b) =>
+              a.username.localeCompare(b.username)
+            )
+      );
+      setBlockSuccess(`@${blockTarget.username} was blocked.`);
+      setBlockTarget(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      setBlockError(err instanceof Error ? err.message : 'Could not block this user.');
+    } finally {
+      setIsBlocking(false);
+    }
+  };
+
+  const handleUnblockUser = async (user: BlockedUser) => {
+    setBlockedError(null);
+    setUnblockingID(user.id);
+    try {
+      await apiRequest(`/api/blocks/${encodeURIComponent(user.id)}`, { method: 'DELETE' });
+      setBlockedUsers((current) => current.filter((item) => item.id !== user.id));
+      setBlockSuccess(`@${user.username} was unblocked. You are not friends again automatically.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      setBlockedError(err instanceof Error ? err.message : 'Could not unblock this user.');
+    } finally {
+      setUnblockingID(null);
+    }
+  };
+
   const incomingRequests = requests.filter((r) => r.is_incoming);
   const friendUsernames = new Set(friends.map((friend) => friend.username));
   const normalizedFriendQuery = friendQuery.trim().toLowerCase();
@@ -193,6 +261,13 @@ export default function Friends() {
               className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent transition hover:bg-accent-hover"
             >
               + Add friend
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('blocked')}
+              className="rounded-lg border border-line bg-card px-4 py-2 text-sm font-medium transition hover:bg-field"
+            >
+              Blocked users
             </button>
           </div>
         </header>
@@ -240,6 +315,19 @@ export default function Friends() {
                 </span>
               </button>
               <button
+                onClick={() => setActiveTab('blocked')}
+                className={`pb-3 text-sm font-medium transition border-b-2 ${
+                  activeTab === 'blocked'
+                    ? 'border-accent text-fg'
+                    : 'border-transparent text-muted'
+                }`}
+              >
+                Blocked{' '}
+                <span className="ml-1.5 rounded-full bg-field px-2 py-0.5 text-xs">
+                  {blockedUsers.length}
+                </span>
+              </button>
+              <button
                 onClick={() => setActiveTab('requests')}
                 className={`pb-3 text-sm font-medium transition border-b-2 ${
                   activeTab === 'requests'
@@ -282,6 +370,14 @@ export default function Friends() {
                   role="status"
                 >
                   {removeSuccess}
+                </p>
+              )}
+              {blockSuccess && (
+                <p
+                  className="mb-3 rounded-lg bg-accent-soft px-3 py-2 text-xs text-accent"
+                  role="status"
+                >
+                  {blockSuccess}
                 </p>
               )}
               {loading ? (
@@ -344,6 +440,17 @@ export default function Friends() {
                               >
                                 {removingFriendID === friend.id ? 'Removing…' : 'Remove'}
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBlockError(null);
+                                  setBlockTarget({ id: friend.id, username: friend.username });
+                                }}
+                                aria-label={`Block @${friend.username}`}
+                                className="ml-2 rounded-lg border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger transition hover:bg-danger/10"
+                              >
+                                Block
+                              </button>
                             </td>
                           </tr>
                         ))
@@ -351,7 +458,7 @@ export default function Friends() {
                     </tbody>
                   </table>
                 </div>
-              ) : (
+              ) : activeTab === 'requests' ? (
                 <div className="space-y-3">
                   {requests.length === 0 ? (
                     <p className="text-sm text-muted">No pending requests.</p>
@@ -385,6 +492,54 @@ export default function Friends() {
                         )}
                       </div>
                     ))
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  <div>
+                    <h2 className="text-sm font-semibold">Block someone</h2>
+                    <p className="mt-1 text-xs text-muted">
+                      Blocking prevents messages, friend requests, and access to your presence.
+                    </p>
+                    <div className="mt-3">
+                      <UserSearch
+                        inputId="block-user-search"
+                        placeholder="Search usernames to block..."
+                        onBlock={(user) => {
+                          setBlockError(null);
+                          setBlockTarget(user);
+                        }}
+                      />
+                    </div>
+                  </div>
+                  {blockedError && (
+                    <p className="text-xs text-danger" role="alert">
+                      {blockedError}
+                    </p>
+                  )}
+                  {blockedUsers.length === 0 ? (
+                    <p className="text-sm text-muted">You have not blocked anyone.</p>
+                  ) : (
+                    <ul className="divide-y divide-line rounded-xl border border-line bg-card">
+                      {blockedUsers.map((user) => (
+                        <li key={user.id} className="flex items-center justify-between gap-4 p-4">
+                          <div>
+                            <p className="text-sm font-medium">@{user.username}</p>
+                            <p className="text-xs text-muted">
+                              Blocked {formatFriendSince(user.blocked_at)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={unblockingID === user.id}
+                            onClick={() => void handleUnblockUser(user)}
+                            className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium hover:bg-field disabled:opacity-50"
+                          >
+                            {unblockingID === user.id ? 'Unblocking…' : 'Unblock'}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
               )}
@@ -452,6 +607,50 @@ export default function Friends() {
           </aside>
         </div>
       </div>
+      {blockTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="block-confirm-title"
+            className="w-full max-w-md space-y-4 rounded-xl border border-line bg-card p-6 shadow-card"
+          >
+            <div>
+              <h2 id="block-confirm-title" className="text-lg font-semibold">
+                Block @{blockTarget.username}?
+              </h2>
+              <p className="mt-2 text-sm text-muted">
+                They will not be able to message you, send you friend requests, or see your online
+                presence. You will not be able to message them or send them friend requests, and
+                they will be removed from your friend list. Existing chat history is retained.
+              </p>
+            </div>
+            {blockError && (
+              <p className="text-sm text-danger" role="alert">
+                {blockError}
+              </p>
+            )}
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                disabled={isBlocking}
+                onClick={() => setBlockTarget(null)}
+                className="rounded-lg border border-line px-4 py-2 text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBlocking}
+                onClick={() => void handleBlockUser()}
+                className="rounded-lg bg-danger px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {isBlocking ? 'Blocking…' : 'Block user'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

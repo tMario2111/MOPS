@@ -46,3 +46,13 @@ func createTables(ctx context.Context, db *bun.DB) error {
 
 	return nil
 }
+
+func ensureBlockUniqueIndex(ctx context.Context, db *bun.DB) error {
+	if _, err := db.ExecContext(ctx, `
+		CREATE UNIQUE INDEX IF NOT EXISTS blocks_blocker_blocked_idx
+		ON blocks (blocker_id, blocked_id)
+	`); err != nil {
+		return fmt.Errorf("create block uniqueness index: %w", err)
+	}
+	return nil
+}

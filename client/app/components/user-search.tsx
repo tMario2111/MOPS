@@ -22,6 +22,8 @@ interface UserSearchProps {
   placeholder?: string;
   /** When provided, each result row becomes a button that calls this. */
   onSelect?: (user: UserSearchResult) => void;
+  /** Adds a separate block action to each result. */
+  onBlock?: (user: UserSearchResult) => void;
   /** Derives the trailing action label and enabled state for a result row. */
   getAction?: (user: UserSearchResult) => UserSearchAction;
 }
@@ -56,6 +58,7 @@ export function UserSearch({
   inputId,
   placeholder = 'Search usernames...',
   onSelect,
+  onBlock,
   getAction,
 }: UserSearchProps) {
   const navigate = useNavigate();
@@ -164,18 +167,30 @@ export function UserSearch({
 
               return (
                 <li key={user.id}>
-                  {onSelect ? (
-                    <button
-                      type="button"
-                      onClick={() => onSelect(user)}
-                      disabled={action?.disabled}
-                      className="-mx-2 flex w-full items-center gap-3 rounded-lg px-2 py-3 text-left transition enabled:hover:bg-field disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {row}
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-3 py-3">{row}</div>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {onSelect ? (
+                      <button
+                        type="button"
+                        onClick={() => onSelect(user)}
+                        disabled={action?.disabled}
+                        className="-mx-2 flex min-w-0 flex-1 items-center gap-3 rounded-lg px-2 py-3 text-left transition enabled:hover:bg-field disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {row}
+                      </button>
+                    ) : (
+                      <div className="flex min-w-0 flex-1 items-center gap-3 py-3">{row}</div>
+                    )}
+                    {onBlock && (
+                      <button
+                        type="button"
+                        aria-label={`Block @${user.username}`}
+                        onClick={() => onBlock(user)}
+                        className="shrink-0 rounded-md border border-line px-2.5 py-1.5 text-xs font-medium text-danger hover:bg-danger/10"
+                      >
+                        Block
+                      </button>
+                    )}
+                  </div>
                 </li>
               );
             })}
