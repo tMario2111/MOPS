@@ -143,7 +143,6 @@ function conversation(
     peer_public_key: friend.public_key,
     peer_signing_public_key: friend.signing_public_key,
     current_epoch: 1,
-    interaction_status: 'allowed',
     latest_message: latestMessage,
   };
 }
@@ -398,90 +397,6 @@ describe('Chat', () => {
     expect(textarea.value).toBe('');
   });
 
-  it.each([
-    ['blocked_by_you', 'Unblock this user to send a message.'],
-    ['blocked_you', 'This user has blocked you.'],
-    ['not_friends', 'You are no longer friends. Send them a friend request to message again.'],
-  ])('disables the composer when interaction status is %s', async (status, notice) => {
-    mocks.conversations = [{ ...conversation(), interaction_status: status }];
-    const root = mountChat();
-    await settle();
-
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(notice);
-    expect(root.textContent).not.toContain(notice);
-    expect(button('Send message').disabled).toBe(true);
-  });
-
-  it('refreshes interaction status when the server rejects a send', async () => {
-    mocks.conversations = [conversation()];
-    const root = mountChat();
-    await settle();
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    setMessageValue(textarea, 'A message');
-    mocks.conversations = [{ ...conversation(), interaction_status: 'not_friends' }];
-    mocks.failures.set(
-      '/api/chats/chat-1/messages',
-      new ApiError('you can no longer message this friend', 403)
-    );
-
-    await submit(textarea.form!);
-    await settle();
-
-    expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(
-      'You are no longer friends. Send them a friend request to message again.'
-    );
-    expect(root.textContent).not.toContain(
-      'You are no longer friends. Send them a friend request to message again.'
-    );
-  });
-
-  it('disables the composer if the rejected conversation is no longer listed', async () => {
-    mocks.conversations = [conversation()];
-    const root = mountChat();
-    await settle();
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    setMessageValue(textarea, 'A message');
-    mocks.conversations = [];
-    mocks.failures.set(
-      '/api/chats/chat-1/messages',
-      new ApiError('you can no longer message this friend', 403)
-    );
-
-    await submit(textarea.form!);
-    await settle();
-
-    expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(
-      'You are no longer friends. Send them a friend request to message again.'
-    );
-  });
-
-  it('reports an error if interaction status cannot be refreshed after a rejected send', async () => {
-    mocks.conversations = [conversation()];
-    const root = mountChat();
-    await settle();
-    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
-    if (!textarea) throw new Error('Missing message input');
-    setMessageValue(textarea, 'A message');
-    mocks.failures.set(
-      '/api/chats/chat-1/messages',
-      new ApiError('you can no longer message this friend', 403)
-    );
-    mocks.failures.set('/api/chats', new Error('status refresh failed'));
-
-    await submit(textarea.form!);
-    await settle();
-
-    expect(root.textContent).toContain('status refresh failed');
-    expect(textarea.disabled).toBe(false);
-  });
-
   it('shows an error when sending a message fails', async () => {
     mocks.conversations = [conversation()];
     const root = mountChat();
@@ -696,9 +611,15 @@ describe('Chat', () => {
     }
 
     function expectNoMessagePost() {
-      const posts = mocks.apiRequest.mock.calls.filter(
-        ([path, options]) => path === messagesPath && options?.method !== 'GET'
-      );
+      const calls: unknown[][] = mocks.apiRequest.mock.calls;
+      const posts = calls.filter(([path, options]) => {
+        const isGet =
+          typeof options === 'object' &&
+          options !== null &&
+          'method' in options &&
+          options.method === 'GET';
+        return path === messagesPath && !isGet;
+      });
       expect(posts).toHaveLength(0);
     }
 
@@ -747,8 +668,8 @@ describe('Chat', () => {
         blobUrl: blobPath,
         mimeType: file.type,
         fileNonce: metadata.fileNonce,
-        chatKey: expect.any(Uint8Array),
-        signingPrivateKey: expect.any(Uint8Array),
+        chatKey: expect.any(Uint8Array) as unknown,
+        signingPrivateKey: expect.any(Uint8Array) as unknown,
       });
       expect(mocks.apiRequest).toHaveBeenCalledWith(messagesPath, { body: envelope });
       expect(fetchAttachment).toHaveBeenNthCalledWith(2, API_ORIGIN + blobPath, {

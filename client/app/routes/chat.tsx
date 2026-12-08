@@ -58,8 +58,6 @@ interface Friend {
   signing_public_key: string;
 }
 
-type EncryptedChatMessage = EncryptedTextMessage | EncryptedImageMessage;
-
 interface ChatMessage {
   id: string;
   epoch: number;
@@ -152,13 +150,11 @@ function resolveSenderSigningKey(
 ): string {
   if (senderID === user.id) {
     return ownSigningPublicKey;
-  }
-  else if (senderID === conversation.peer_id) {
+  } else if (senderID === conversation.peer_id) {
     return conversation.peer_signing_public_key;
   } else {
     throw new Error('Message sender is not a member of this conversation.');
   }
-
 }
 
 async function decryptMessage(
@@ -192,7 +188,12 @@ async function decryptMessage(
     );
     return 'Sent a photo';
   }
-  return decryptTextMessage(message as EncryptedTextMessage, conversation.id, chatKey, senderSigningKey);
+  return decryptTextMessage(
+    message as EncryptedTextMessage,
+    conversation.id,
+    chatKey,
+    senderSigningKey
+  );
 }
 
 // -----
@@ -219,12 +220,7 @@ async function fetchAndDecryptImageUrl(
     accountPrivateKey,
     keyCache
   );
-  const metadata = await decryptImageMetadata(
-    message,
-    conversation.id,
-    chatKey,
-    senderSigningKey
-  );
+  const metadata = await decryptImageMetadata(message, conversation.id, chatKey, senderSigningKey);
   const response = await fetch(`${getApiBaseUrl()}${metadata.blobUrl}`, {
     credentials: 'include',
     cache: 'no-store',
@@ -258,7 +254,7 @@ async function renderMessage(
   keyCache: Map<string, Uint8Array>,
   objectUrls: Map<string, string>
 ): Promise<RenderedMessage> {
-  if (message.type === "image") {
+  if (message.type === 'image') {
     try {
       const image = await fetchAndDecryptImageUrl(
         message as EncryptedImageMessage,
@@ -278,8 +274,8 @@ async function renderMessage(
         imageUrl: image.url,
         imageAlt: image.alt,
         client_timestamp: message.client_timestamp,
-        server_seq: message.server_seq
-      }
+        server_seq: message.server_seq,
+      };
     } catch {
       return {
         id: message.id,
@@ -1058,11 +1054,7 @@ export default function Chat() {
     }
   }
 
-  function applySentMessage(
-    conversationID: string,
-    saved: ChatMessage,
-    rendered: RenderedMessage
-  ) {
+  function applySentMessage(conversationID: string, saved: ChatMessage, rendered: RenderedMessage) {
     if (selectedConversationIDRef.current === conversationID) {
       // The live connection may have delivered this message already.
       setMessages((current) => mergeMessages(current, [rendered]));
@@ -1203,8 +1195,9 @@ export default function Chat() {
       <div className="flex min-w-0 flex-1 p-3 sm:p-5">
         <section className="mx-auto flex min-h-0 w-full max-w-[1440px] overflow-hidden rounded-xl border border-line bg-card shadow-card">
           <aside
-            className={`chat-list-panel w-full shrink-0 border-r border-line sm:w-[300px] lg:w-[344px] ${selectedConversation ? 'hidden sm:flex' : 'flex'
-              } flex-col`}
+            className={`chat-list-panel w-full shrink-0 border-r border-line sm:w-[300px] lg:w-[344px] ${
+              selectedConversation ? 'hidden sm:flex' : 'flex'
+            } flex-col`}
             aria-label="Conversations"
           >
             <header className="border-b border-line px-5 pb-4 pt-5">
@@ -1288,10 +1281,11 @@ export default function Chat() {
                           selectedConversationIDRef.current = conversation.id;
                           setSelectedConversationID(conversation.id);
                         }}
-                        className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition ${(selectedConversationID ?? urlConversationID) === conversation.id
+                        className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition ${
+                          (selectedConversationID ?? urlConversationID) === conversation.id
                             ? 'bg-accent-soft'
                             : 'hover:bg-field/70'
-                          }`}
+                        }`}
                       >
                         <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
                           {conversation.peer_username.slice(0, 2).toUpperCase()}
@@ -1322,8 +1316,9 @@ export default function Chat() {
           </aside>
 
           <div
-            className={`chat-conversation-panel min-w-0 flex-1 flex-col ${selectedConversation ? 'flex' : 'hidden sm:flex'
-              }`}
+            className={`chat-conversation-panel min-w-0 flex-1 flex-col ${
+              selectedConversation ? 'flex' : 'hidden sm:flex'
+            }`}
           >
             {selectedConversation ? (
               <>
@@ -1431,17 +1426,19 @@ export default function Chat() {
                           const startsNewDay =
                             previous !== undefined &&
                             getLocalDateKey(previous.client_timestamp) !==
-                            getLocalDateKey(message.client_timestamp);
+                              getLocalDateKey(message.client_timestamp);
                           const startsNewGroup =
                             previous === undefined ||
                             startsNewDay ||
                             previous.sender_id !== message.sender_id;
                           const showAvatar = !isOutgoing && startsNewGroup;
                           const bubbleStyle = isOutgoing
-                            ? `bg-[#214e49] text-[#e0f3ed] ${startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
-                            }`
-                            : `bg-[#1d2a36] text-fg ${startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
-                            }`;
+                            ? `bg-[#214e49] text-[#e0f3ed] ${
+                                startsNewGroup ? 'rounded-br-sm' : 'rounded-r-md'
+                              }`
+                            : `bg-[#1d2a36] text-fg ${
+                                startsNewGroup ? 'rounded-bl-sm' : 'rounded-l-md'
+                              }`;
 
                           return (
                             <li className={`${startsNewDay ? 'pt-4' : ''}`} key={message.id}>
@@ -1462,19 +1459,23 @@ export default function Chat() {
                               >
                                 {!isOutgoing && (
                                   <span
-                                    className={`flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent ${showAvatar ? '' : 'invisible'
-                                      }`}
+                                    className={`flex size-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent ${
+                                      showAvatar ? '' : 'invisible'
+                                    }`}
                                     aria-hidden="true"
                                   >
                                     {selectedConversation.peer_username.slice(0, 1).toUpperCase()}
                                   </span>
                                 )}
                                 <div
-                                  className={`max-w-[85%] sm:max-w-[70%] ${isOutgoing ? 'text-right' : ''
-                                    }`}
+                                  className={`max-w-[85%] sm:max-w-[70%] ${
+                                    isOutgoing ? 'text-right' : ''
+                                  }`}
                                 >
                                   {message.kind === 'image' && message.imageUrl ? (
-                                    <div className={`overflow-hidden rounded-2xl p-1.5 ${bubbleStyle}`}>
+                                    <div
+                                      className={`overflow-hidden rounded-2xl p-1.5 ${bubbleStyle}`}
+                                    >
                                       <img
                                         src={message.imageUrl}
                                         alt={message.imageAlt ?? 'Encrypted image'}
