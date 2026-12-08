@@ -30,6 +30,8 @@ member, so that outsiders cannot tell whether a group exists.
 | `POST /api/groups` | Create a group |
 | `GET /api/groups/:id` | Encrypted info, members with their public keys, former members, epoch state |
 | `PUT /api/groups/:id/info` | Admins change the encrypted name and description |
+| `POST /api/groups/:id/members` | Admins add friends; rotates the key |
+| `DELETE /api/groups/:id/members/:userId` | Admins remove a member; rotates the key |
 | `GET /api/groups/:id/key?epoch=` | The caller's sealed chat key for an epoch |
 | `GET /api/groups/:id/messages` | History, with the same paging as direct conversations |
 | `POST /api/groups/:id/messages` | Send an encrypted message |
@@ -102,6 +104,43 @@ client reloads and asks the admin to save again. Members are notified with
 The signature shows which member wrote the info. The server, not the signature,
 enforces that only admins can change it: a key rotation by any member re-signs
 the same info (see below).
+
+### Epoch changes
+
+Every membership change moves the group to a new epoch with a new chat key
+(`FR-KEY-05`, `FR-KEY-06`). The acting member's browser creates the key, seals
+it to exactly the members after the change and re-encrypts the group info for
+the new epoch. Every epoch change sends
+
+```json
+{
+  "expected_epoch": 3,
+  "wrapped_keys": [{ "user_id": "<uuid>", "wrapped_key": "<sealed box>" }],
+  "info": { "ciphertext": "...", "nonce": "...", "signature": "..." }
+}
+```
+
+The server locks the group row, and answers `409` unless `expected_epoch` is
+still the current epoch. This compare-and-swap means two concurrent changes
+cannot both succeed; the loser reloads and tries again. It answers `400` unless
+there is exactly one key for each resulting member, so a removed member never
+receives a later key. Keys are only sealed to identity keys the acting device
+has accepted.
+
+### Adding and removing members
+
+`POST /api/groups/:id/members` also takes `member_ids`. Only admins may add,
+and only active friends of the admin with no block either way, up to 250
+members. New members join at the new epoch and so cannot read earlier messages.
+A removed member can be added again; they start from the epoch they rejoin at.
+
+`DELETE /api/groups/:id/members/:userId` lets an admin remove any other member,
+admins included. Admins leave rather than remove themselves. The removed member
+is marked with `left_at`, loses access to the group's history, keys and
+messages, and gets a `group_changed` event so that the group disappears from
+their list.
+
+Both endpoints notify every member before and after the change.
 
 ## History visibility
 

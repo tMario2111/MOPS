@@ -11,6 +11,7 @@ import {
 import type { GroupConversation, GroupMember } from '../lib/groups';
 import { ContactKeyBadge } from './contact-verification';
 import { groupInitials } from './group-conversation';
+import type { GroupCandidate } from './group-create-dialog';
 
 /** Admins first, then in the order people joined. */
 export function sortMembers(members: GroupMember[]): GroupMember[] {
@@ -102,6 +103,112 @@ function GroupInfoEditor({
   );
 }
 
+/** Lets an admin add friends to the group (#45). */
+function AddMembersSection({
+  candidates,
+  onAdd,
+}: {
+  candidates: GroupCandidate[];
+  onAdd: (memberIDs: string[]) => Promise<void>;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [isAdding, setIsAdding] = useState(false);
+
+  async function add() {
+    if (selected.length === 0) {
+      setError('Choose at least one friend.');
+      return;
+    }
+    setError(null);
+    setIsAdding(true);
+    try {
+      await onAdd(selected);
+      setSelected([]);
+      setIsOpen(false);
+    } catch (addError) {
+      setError(addError instanceof Error ? addError.message : 'Could not add members.');
+    } finally {
+      setIsAdding(false);
+    }
+  }
+
+  if (!isOpen) {
+    return (
+      <button
+        type="button"
+        onClick={() => setIsOpen(true)}
+        className="mt-4 w-full rounded-lg border border-line px-3 py-2 text-xs text-fg hover:bg-field"
+      >
+        Add members
+      </button>
+    );
+  }
+  return (
+    <section className="mt-4 rounded-lg border border-line p-3" aria-label="Add members">
+      <p className="text-xs font-medium">Add friends</p>
+      <p className="mt-1 text-[11px] leading-4 text-muted">
+        New members cannot read messages sent before they join.
+      </p>
+      <ul className="mt-2 max-h-48 overflow-y-auto">
+        {candidates.length === 0 ? (
+          <li className="py-2 text-xs text-muted">All your friends are already in this group.</li>
+        ) : (
+          candidates.map((candidate) => (
+            <li key={candidate.id}>
+              <label
+                className={`flex items-center gap-3 rounded-lg px-2 py-1.5 text-sm ${
+                  candidate.selectable ? 'cursor-pointer hover:bg-field' : 'opacity-60'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.includes(candidate.id)}
+                  disabled={!candidate.selectable}
+                  onChange={() =>
+                    setSelected((current) =>
+                      current.includes(candidate.id)
+                        ? current.filter((id) => id !== candidate.id)
+                        : [...current, candidate.id]
+                    )
+                  }
+                />
+                <span className="min-w-0 flex-1 truncate">{candidate.username}</span>
+                {!candidate.selectable && (
+                  <span className="text-[10px] text-danger">Keys changed</span>
+                )}
+              </label>
+            </li>
+          ))
+        )}
+      </ul>
+      {error && (
+        <p className="mt-2 text-xs text-danger" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="mt-2 flex gap-2">
+        <button
+          type="button"
+          onClick={() => void add()}
+          disabled={isAdding}
+          className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+        >
+          {isAdding ? 'Adding…' : 'Add selected'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setIsOpen(false)}
+          className="rounded-lg px-3 py-1.5 text-xs text-muted hover:bg-field hover:text-fg"
+        >
+          Cancel
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function formatJoined(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
@@ -117,7 +224,9 @@ export function GroupInfoPanel({
   onVerify,
   onClose,
   onSaveInfo,
-  memberActions,
+  addCandidates = [],
+  onAddMembers,
+  onRemoveMember,
   children,
 }: {
   group: GroupConversation;
@@ -127,8 +236,10 @@ export function GroupInfoPanel({
   onClose: () => void;
   /** Saves new info; only offered to admins. */
   onSaveInfo?: (info: GroupInfo) => Promise<void>;
-  /** Extra controls for one member row, such as removing them. */
-  memberActions?: (member: GroupMember) => ReactNode;
+  /** Friends who are not in the group yet. */
+  addCandidates?: GroupCandidate[];
+  onAddMembers?: (memberIDs: string[]) => Promise<void>;
+  onRemoveMember?: (memberID: string) => Promise<void>;
   /** Sections shown below the member list. */
   children?: ReactNode;
 }) {
@@ -136,6 +247,30 @@ export function GroupInfoPanel({
   const closeButton = useRef<HTMLButtonElement>(null);
   const isAdmin = group.role === 'admin';
   const [isEditing, setIsEditing] = useState(false);
+  // A removal waits for a second click to confirm it.
+  const [confirmingRemoval, setConfirmingRemoval] = useState<string | null>(null);
+  const [removingID, setRemovingID] = useState<string | null>(null);
+  const [memberError, setMemberError] = useState<string | null>(null);
+
+  async function remove(member: GroupMember) {
+    if (!onRemoveMember) return;
+    if (confirmingRemoval !== member.id) {
+      setConfirmingRemoval(member.id);
+      return;
+    }
+    setMemberError(null);
+    setRemovingID(member.id);
+    try {
+      await onRemoveMember(member.id);
+    } catch (removeError) {
+      setMemberError(
+        removeError instanceof Error ? removeError.message : 'Could not remove this member.'
+      );
+    } finally {
+      setRemovingID(null);
+      setConfirmingRemoval(null);
+    }
+  }
 
   useEffect(() => {
     closeButton.current?.focus();
@@ -231,11 +366,41 @@ export function GroupInfoPanel({
                       onClick={() => onVerify(member.id)}
                     />
                   )}
-                  {!isSelf && memberActions?.(member)}
+                  {!isSelf && isAdmin && onRemoveMember && (
+                    <button
+                      type="button"
+                      onClick={() => void remove(member)}
+                      disabled={removingID !== null}
+                      aria-label={
+                        confirmingRemoval === member.id
+                          ? `Confirm removing ${member.username}`
+                          : `Remove ${member.username}`
+                      }
+                      className={`rounded-lg px-2 py-1 text-[10px] transition disabled:opacity-50 ${
+                        confirmingRemoval === member.id
+                          ? 'bg-danger/15 text-danger'
+                          : 'text-muted hover:bg-field hover:text-danger'
+                      }`}
+                    >
+                      {removingID === member.id
+                        ? 'Removing…'
+                        : confirmingRemoval === member.id
+                          ? 'Confirm'
+                          : 'Remove'}
+                    </button>
+                  )}
                 </li>
               );
             })}
           </ul>
+          {memberError && (
+            <p className="mt-2 text-xs text-danger" role="alert">
+              {memberError}
+            </p>
+          )}
+          {isAdmin && onAddMembers && (
+            <AddMembersSection candidates={addCandidates} onAdd={onAddMembers} />
+          )}
           {!isAdmin && (
             <p className="mt-4 text-[11px] leading-5 text-muted">
               Only admins can change the group or its members.

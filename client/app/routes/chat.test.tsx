@@ -1458,6 +1458,103 @@ describe('Chat', () => {
       expect(() => button('Edit name and description')).toThrow();
     });
 
+    it('adds friends with a new key for every member', async () => {
+      const friend2 = {
+        id: 'friend-2',
+        username: 'zoe_new',
+        public_key: 'zoe-public-key',
+        signing_public_key: 'zoe-signing-key',
+      };
+      mocks.friends = [friend, friend2];
+      const root = await openGroupInfo();
+      click(button('Add members'));
+      const section = root.querySelector('[aria-label="Add members"]')!;
+      expect(section.textContent).toContain('zoe_new');
+      expect(section.textContent).not.toContain(friend.username);
+      click(button('Add selected'));
+      expect(section.textContent).toContain('Choose at least one friend.');
+
+      click(section.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+      await act(async () => {
+        button('Add selected').click();
+        await Promise.resolve();
+      });
+      await settle();
+      await settle();
+
+      expect(mocks.encryptGroupInfo).toHaveBeenLastCalledWith(
+        { name: 'Book club', description: 'Weekly plans' },
+        'group-1',
+        2,
+        currentUser.id,
+        expect.any(Uint8Array),
+        expect.any(Uint8Array)
+      );
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/groups/group-1/members', {
+        body: {
+          expected_epoch: 1,
+          wrapped_keys: [
+            { user_id: currentUser.id, wrapped_key: 'wrapped-for-own-public-key' },
+            { user_id: friend.id, wrapped_key: 'wrapped-for-friend-public-key' },
+            { user_id: 'friend-2', wrapped_key: 'wrapped-for-zoe-public-key' },
+          ],
+          info: { ciphertext: 'info-ciphertext', nonce: 'info-nonce', signature: 'info-signature' },
+          member_ids: ['friend-2'],
+        },
+      });
+    });
+
+    it('removes a member after confirmation and seals the key to the rest', async () => {
+      const root = await openGroupInfo();
+      click(button(`Remove ${friend.username}`));
+      expect(mocks.apiRequest).not.toHaveBeenCalledWith(
+        `/api/groups/group-1/members/${friend.id}`,
+        expect.anything()
+      );
+      await act(async () => {
+        button(`Confirm removing ${friend.username}`).click();
+        await Promise.resolve();
+      });
+      await settle();
+      await settle();
+
+      expect(mocks.apiRequest).toHaveBeenCalledWith(`/api/groups/group-1/members/${friend.id}`, {
+        method: 'DELETE',
+        body: {
+          expected_epoch: 1,
+          wrapped_keys: [{ user_id: currentUser.id, wrapped_key: 'wrapped-for-own-public-key' }],
+          info: { ciphertext: 'info-ciphertext', nonce: 'info-nonce', signature: 'info-signature' },
+        },
+      });
+      expect(root.textContent).toContain('Book club');
+    });
+
+    it('asks to retry a removal when the group changed meanwhile', async () => {
+      const root = await openGroupInfo();
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) =>
+          path.startsWith('/api/groups/group-1/members/')
+            ? Promise.reject(new ApiError('the group changed', 409))
+            : (base?.(path, options) as Promise<unknown>)
+      );
+      click(button(`Remove ${friend.username}`));
+      await act(async () => {
+        button(`Confirm removing ${friend.username}`).click();
+        await Promise.resolve();
+      });
+      await settle();
+      expect(root.textContent).toContain('The group changed in the meantime. Try again.');
+      expect(mocks.clearChatKey).toHaveBeenCalled();
+    });
+
+    it('hides member management from members', async () => {
+      const root = await openGroupInfo('member');
+      expect(() => button('Add members')).toThrow();
+      expect(() => button(`Remove ${friend.username}`)).toThrow();
+      expect(root.textContent).toContain(friend.username);
+    });
+
     it('creates a group with chosen friends and opens it', async () => {
       vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-0000000000aa');
       const root = mountChat();

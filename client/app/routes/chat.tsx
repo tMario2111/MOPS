@@ -1255,6 +1255,97 @@ export default function Chat() {
     }
   }
 
+  /**
+   * Moves a group to a new epoch with a fresh key sealed to exactly
+   * `memberIDs`, re-encrypting the info for it. `send` makes the request.
+   */
+  async function changeGroupEpoch(
+    group: GroupConversation,
+    memberIDs: string[],
+    send: (body: Record<string, unknown>) => Promise<unknown>
+  ) {
+    const privateKeys = getActivePrivateKeys();
+    if (!user || !accountKeys || !privateKeys) {
+      leaveToLogin();
+      return;
+    }
+    // Keys are only sealed to identity keys this device has accepted.
+    const recipients = memberIDs.map((id) => {
+      if (id === user.id) {
+        return { id, public_key: accountKeys.public_key };
+      }
+      const contact = contactsByID.get(id);
+      const status = keyStatusOf(contact);
+      if (!contact || (status !== 'verified' && status !== 'unverified')) {
+        throw new Error(
+          `Accept the new keys of ${contact?.username ?? 'every member'} before changing the group.`
+        );
+      }
+      return { id, public_key: contact.keys.public_key };
+    });
+    const epoch = group.current_epoch + 1;
+    const chatKey = await createChatKey();
+    let keepKey = false;
+    try {
+      const [info, wrappedKeys] = await Promise.all([
+        encryptGroupInfo(
+          { name: group.name, description: group.description },
+          group.id,
+          epoch,
+          user.id,
+          chatKey,
+          privateKeys.ed25519PrivateKey
+        ),
+        wrapGroupKey(chatKey, recipients),
+      ]);
+      await send({
+        expected_epoch: group.current_epoch,
+        wrapped_keys: wrappedKeys,
+        info: { ciphertext: info.ciphertext, nonce: info.nonce, signature: info.signature },
+      });
+      keyCache.current.set(`${group.id}:${epoch}`, chatKey);
+      keepKey = true;
+    } catch (changeError) {
+      if (changeError instanceof ApiError && changeError.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      if (changeError instanceof ApiError && changeError.status === 409) {
+        await reloadLists();
+        throw new Error('The group changed in the meantime. Try again.');
+      }
+      throw changeError;
+    } finally {
+      if (!keepKey) {
+        clearChatKey(chatKey);
+      }
+    }
+    await reloadLists();
+  }
+
+  async function handleAddMembers(group: GroupConversation, newMemberIDs: string[]) {
+    await changeGroupEpoch(
+      group,
+      [...group.members.map((member) => member.id), ...newMemberIDs],
+      (body) =>
+        apiRequest(`/api/groups/${encodeURIComponent(group.id)}/members`, {
+          body: { ...body, member_ids: newMemberIDs },
+        })
+    );
+  }
+
+  async function handleRemoveMember(group: GroupConversation, memberID: string) {
+    await changeGroupEpoch(
+      group,
+      group.members.map((member) => member.id).filter((id) => id !== memberID),
+      (body) =>
+        apiRequest(
+          `/api/groups/${encodeURIComponent(group.id)}/members/${encodeURIComponent(memberID)}`,
+          { method: 'DELETE', body }
+        )
+    );
+  }
+
   async function handleCreateGroup(info: GroupInfo, memberIDs: string[]) {
     const privateKeys = getActivePrivateKeys();
     if (!user || !accountKeys || !privateKeys) {
@@ -1795,6 +1886,11 @@ export default function Chat() {
           onVerify={setVerifyingContactID}
           onClose={() => setGroupInfoID(null)}
           onSaveInfo={(info) => handleUpdateGroupInfo(selectedGroup, info)}
+          addCandidates={groupCandidates.filter(
+            (candidate) => !selectedGroup.members.some((member) => member.id === candidate.id)
+          )}
+          onAddMembers={(ids) => handleAddMembers(selectedGroup, ids)}
+          onRemoveMember={(id) => handleRemoveMember(selectedGroup, id)}
         />
       )}
       {isCreatingGroup && (

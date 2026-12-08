@@ -331,6 +331,238 @@ func (h *groupsHandler) updateInfo(c *gin.Context) {
 	})
 }
 
+// epochChangeRequest moves a group to a new epoch: a fresh chat key sealed
+// to exactly the resulting members, and the info re-encrypted under it.
+type epochChangeRequest struct {
+	ExpectedEpoch int                    `json:"expected_epoch"`
+	WrappedKeys   []wrappedEpochKeyInput `json:"wrapped_keys"`
+	Info          groupInfoInput         `json:"info"`
+}
+
+type addGroupMembersRequest struct {
+	epochChangeRequest
+	MemberIDs []string `json:"member_ids"`
+}
+
+// beginEpochChange checks an epoch change before anything is written. The
+// chat row must be locked. It writes the error response itself.
+func beginEpochChange(c *gin.Context, chat Chat, input epochChangeRequest, members []uuid.UUID) (map[uuid.UUID]string, bool) {
+	if input.ExpectedEpoch != chat.CurrentEpoch {
+		respondError(c, http.StatusConflict, "the group changed; reload and try again")
+		return nil, false
+	}
+	wrappedKeys, err := validateGroupWrappedKeys(input.WrappedKeys, members)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if err := validateGroupInfo(input.Info); err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	return wrappedKeys, true
+}
+
+// commitEpochChange stores the new keys and info and advances the epoch.
+func commitEpochChange(
+	ctx context.Context, tx bun.Tx, chat Chat, actorID uuid.UUID, input epochChangeRequest,
+	wrappedKeys map[uuid.UUID]string, now time.Time,
+) (int, error) {
+	epoch := chat.CurrentEpoch + 1
+	if err := insertEpochKeys(ctx, tx, chat.ID, epoch, wrappedKeys, now); err != nil {
+		return 0, err
+	}
+	_, err := tx.NewUpdate().Model((*Chat)(nil)).
+		Set("current_epoch = ?", epoch).
+		Set("rotation_required = FALSE").
+		Set("encrypted_info = ?", input.Info.Ciphertext).
+		Set("info_nonce = ?", input.Info.Nonce).
+		Set("info_signature = ?", input.Info.Signature).
+		Set("info_epoch = ?", epoch).
+		Set("info_updated_by = ?", actorID).
+		Where("id = ? AND current_epoch = ?", chat.ID, chat.CurrentEpoch).
+		Exec(ctx)
+	return epoch, err
+}
+
+// requireGroupAdmin locks the group and checks that the user is an admin.
+func (h *groupsHandler) requireGroupAdmin(c *gin.Context, ctx context.Context, tx bun.Tx, userID, chatID uuid.UUID) (Chat, bool) {
+	member, chat, ok := h.requireGroupMember(c, ctx, tx, userID, chatID, true)
+	if !ok {
+		return Chat{}, false
+	}
+	if member.Role != groupRoleAdmin {
+		respondError(c, http.StatusForbidden, "only group admins can manage members")
+		return Chat{}, false
+	}
+	return chat, true
+}
+
+// POST /api/groups/:id/members adds friends of the admin and rotates the key,
+// so new members cannot read earlier messages.
+func (h *groupsHandler) addMembers(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	var input addGroupMembersRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	invitees, err := parseGroupInvitees(input.MemberIDs, userID)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not add members")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	chat, ok := h.requireGroupAdmin(c, ctx, tx, userID, chatID)
+	if !ok {
+		return
+	}
+	current, err := activeGroupMembers(ctx, tx, chatID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch group members")
+		return
+	}
+	existing := make(map[uuid.UUID]bool, len(current))
+	for _, id := range current {
+		existing[id] = true
+	}
+	for _, id := range invitees {
+		if existing[id] {
+			respondError(c, http.StatusBadRequest, "already a group member")
+			return
+		}
+	}
+	if len(current)+len(invitees) > maxGroupMembers {
+		respondError(c, http.StatusBadRequest, "a group can have at most 250 members")
+		return
+	}
+	resulting := append(append([]uuid.UUID{}, current...), invitees...)
+	wrappedKeys, ok := beginEpochChange(c, chat, input.epochChangeRequest, resulting)
+	if !ok {
+		return
+	}
+	if allowed, err := canAddToGroup(ctx, tx, userID, invitees); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify group members")
+		return
+	} else if !allowed {
+		respondError(c, http.StatusForbidden, "you can only add your friends to a group")
+		return
+	}
+
+	now := time.Now().UTC()
+	epoch, err := commitEpochChange(ctx, tx, chat, userID, input.epochChangeRequest, wrappedKeys, now)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the group key")
+		return
+	}
+	rows := make([]*ChatMember, 0, len(invitees))
+	for _, id := range invitees {
+		rows = append(rows, &ChatMember{
+			ChatID: chatID, UserID: id, Role: groupRoleMember, JoinedAt: now, JoinedEpoch: epoch,
+		})
+	}
+	if _, err := tx.NewInsert().Model(&rows).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not add members")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not add members")
+		return
+	}
+	h.publishGroupChanged(chatID, resulting...)
+	c.JSON(http.StatusOK, gin.H{"current_epoch": epoch})
+}
+
+// DELETE /api/groups/:id/members/:userId removes a member and rotates the key,
+// so the removed member cannot read later messages.
+func (h *groupsHandler) removeMember(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	targetID, err := uuid.Parse(c.Param("userId"))
+	if err != nil || targetID == uuid.Nil {
+		respondError(c, http.StatusBadRequest, "invalid member id")
+		return
+	}
+	if targetID == userID {
+		respondError(c, http.StatusBadRequest, "leave the group instead of removing yourself")
+		return
+	}
+	var input epochChangeRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove member")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	chat, ok := h.requireGroupAdmin(c, ctx, tx, userID, chatID)
+	if !ok {
+		return
+	}
+	current, err := activeGroupMembers(ctx, tx, chatID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch group members")
+		return
+	}
+	remaining := make([]uuid.UUID, 0, len(current))
+	found := false
+	for _, id := range current {
+		if id == targetID {
+			found = true
+		} else {
+			remaining = append(remaining, id)
+		}
+	}
+	if !found {
+		respondError(c, http.StatusNotFound, "group member not found")
+		return
+	}
+	wrappedKeys, ok := beginEpochChange(c, chat, input, remaining)
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
+	if _, err := tx.NewUpdate().Model((*ChatMember)(nil)).
+		Set("left_at = ?", now).
+		Where("chat_id = ? AND user_id = ? AND left_at IS NULL", chatID, targetID).
+		Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove member")
+		return
+	}
+	epoch, err := commitEpochChange(ctx, tx, chat, userID, input, wrappedKeys, now)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the group key")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove member")
+		return
+	}
+	h.publishGroupChanged(chatID, current...)
+	c.JSON(http.StatusOK, gin.H{"current_epoch": epoch})
+}
+
 // GET /api/groups/:id/key
 func (h *groupsHandler) getEpochKey(c *gin.Context) {
 	userID := c.MustGet("user_id").(uuid.UUID)

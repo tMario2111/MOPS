@@ -333,3 +333,83 @@ func TestIntegrationGroupInfoEditing(t *testing.T) {
 		t.Fatalf("stored info = %v", stored)
 	}
 }
+
+func testEpochChange(expected int, members ...uuid.UUID) epochChangeRequest {
+	return epochChangeRequest{ExpectedEpoch: expected, WrappedKeys: testWrappedKeys(members...), Info: testGroupInfo()}
+}
+
+func TestIntegrationGroupMemberManagement(t *testing.T) {
+	env := newIntegrationEnv(t)
+	alice, bob, carol := env.createUser("alice"), env.createUser("bob"), env.createUser("carol")
+	dave, mallory := env.createUser("dave"), env.createUser("mallory")
+	for _, friend := range []uuid.UUID{bob, carol, dave} {
+		env.befriend(alice, friend)
+	}
+	env.befriend(bob, mallory)
+	groupID := env.createTestGroup(alice, bob, carol)
+	base := "/api/groups/" + groupID.String()
+	env.expect(bob, http.MethodPost, base+"/messages", testMessage(1), http.StatusCreated)
+
+	add := func(user uuid.UUID, expected int, ids []uuid.UUID, keys ...uuid.UUID) addGroupMembersRequest {
+		raw := make([]string, 0, len(ids))
+		for _, id := range ids {
+			raw = append(raw, id.String())
+		}
+		return addGroupMembersRequest{epochChangeRequest: testEpochChange(expected, keys...), MemberIDs: raw}
+	}
+
+	// Only admins add, only their friends, with a key for every resulting member.
+	env.expect(bob, http.MethodPost, base+"/members", add(bob, 1, []uuid.UUID{mallory}, alice, bob, carol, mallory), http.StatusForbidden)
+	env.expect(alice, http.MethodPost, base+"/members", add(alice, 1, []uuid.UUID{mallory}, alice, bob, carol, mallory), http.StatusForbidden)
+	env.expect(alice, http.MethodPost, base+"/members", add(alice, 1, []uuid.UUID{dave}, alice, bob, carol), http.StatusBadRequest)
+	env.expect(alice, http.MethodPost, base+"/members", add(alice, 2, []uuid.UUID{dave}, alice, bob, carol, dave), http.StatusConflict)
+	env.expect(alice, http.MethodPost, base+"/members", add(alice, 1, []uuid.UUID{bob}, alice, bob, carol), http.StatusBadRequest)
+	added := env.expect(alice, http.MethodPost, base+"/members", add(alice, 1, []uuid.UUID{dave}, alice, bob, carol, dave), http.StatusOK)
+	if added["current_epoch"] != float64(2) {
+		t.Fatalf("epoch after adding = %v", added)
+	}
+
+	// The new member cannot read what was sent before they joined.
+	if got := messageCount(env.expect(dave, http.MethodGet, base+"/messages", nil, http.StatusOK)); got != 0 {
+		t.Fatalf("dave sees %d earlier messages", got)
+	}
+	env.expect(dave, http.MethodGet, base+"/key?epoch=1", nil, http.StatusForbidden)
+	env.expect(dave, http.MethodGet, base+"/key?epoch=2", nil, http.StatusOK)
+	env.expect(carol, http.MethodPost, base+"/messages", testMessage(1), http.StatusConflict)
+	env.expect(carol, http.MethodPost, base+"/messages", testMessage(2), http.StatusCreated)
+
+	// Removing a member rotates the key to the others only.
+	env.expect(carol, http.MethodDelete, base+"/members/"+bob.String(), testEpochChange(2, alice, carol, dave), http.StatusForbidden)
+	env.expect(alice, http.MethodDelete, base+"/members/"+bob.String(), testEpochChange(2, alice, bob, carol, dave), http.StatusBadRequest)
+	env.expect(alice, http.MethodDelete, base+"/members/"+alice.String(), testEpochChange(2, bob, carol, dave), http.StatusBadRequest)
+	env.expect(alice, http.MethodDelete, base+"/members/"+mallory.String(), testEpochChange(2, alice, bob, carol, dave), http.StatusNotFound)
+	env.expect(alice, http.MethodDelete, base+"/members/"+bob.String(), testEpochChange(2, alice, carol, dave), http.StatusOK)
+
+	env.expect(bob, http.MethodGet, base, nil, http.StatusNotFound)
+	env.expect(bob, http.MethodGet, base+"/messages", nil, http.StatusNotFound)
+	env.expect(bob, http.MethodGet, base+"/key?epoch=3", nil, http.StatusNotFound)
+	env.expect(bob, http.MethodPost, base+"/messages", testMessage(3), http.StatusNotFound)
+	if _, ok := conversationTypes(env.expect(bob, http.MethodGet, "/api/chats", nil, http.StatusOK))[groupID.String()]; ok {
+		t.Fatal("bob still lists the group he was removed from")
+	}
+	env.expect(dave, http.MethodPost, base+"/messages", testMessage(3), http.StatusCreated)
+	if got := messageCount(env.expect(dave, http.MethodGet, base+"/messages", nil, http.StatusOK)); got != 2 {
+		t.Fatalf("dave sees %d messages, want 2", got)
+	}
+	detail := env.expect(alice, http.MethodGet, base, nil, http.StatusOK)
+	if members, _ := detail["members"].([]any); len(members) != 3 {
+		t.Fatalf("members after removal = %v", detail["members"])
+	}
+	if former, _ := detail["former_members"].([]any); len(former) != 1 {
+		t.Fatalf("former members = %v", detail["former_members"])
+	}
+
+	// A removed member can be added again and starts from the new epoch.
+	env.expect(alice, http.MethodPost, base+"/members", add(alice, 3, []uuid.UUID{bob}, alice, carol, dave, bob), http.StatusOK)
+	if got := messageCount(env.expect(bob, http.MethodGet, base+"/messages", nil, http.StatusOK)); got != 0 {
+		t.Fatalf("re-added bob sees %d messages", got)
+	}
+	if former, _ := env.expect(alice, http.MethodGet, base, nil, http.StatusOK)["former_members"].([]any); len(former) != 0 {
+		t.Fatalf("former members after re-adding = %v", former)
+	}
+}
