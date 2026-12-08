@@ -44,7 +44,7 @@ export function GroupConversationPanel({
   reloadToken,
   canSend,
   notice,
-  headerActions,
+  onOpenInfo,
   onBack,
   onSent,
   onStale,
@@ -59,7 +59,8 @@ export function GroupConversationPanel({
   reloadToken: number;
   canSend: boolean;
   notice?: ReactNode;
-  headerActions?: ReactNode;
+  /** Opens the group's settings. */
+  onOpenInfo?: () => void;
   onBack: () => void;
   onSent: (message: GroupMessage, text: string) => void;
   /** The server refused a send because the key epoch moved on. */
@@ -251,20 +252,29 @@ export function GroupConversationPanel({
         >
           ←
         </button>
-        <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-xs font-semibold text-accent">
-          {groupInitials(group.name)}
-        </div>
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold">{group.name}</h2>
-          <p className="truncate text-[11px] text-muted">
-            {group.members.length} {group.members.length === 1 ? 'member' : 'members'}
-            {group.description ? ` · ${group.description}` : ''}
-          </p>
+        <div className="relative -mx-2 flex min-w-0 flex-1 items-center gap-3 rounded-xl px-2 py-1 transition hover:bg-accent-soft/40 has-[button:focus-visible]:outline-2 has-[button:focus-visible]:outline-accent">
+          {/* Covers the avatar and name, so the whole area opens the group's settings. */}
+          <button
+            type="button"
+            onClick={onOpenInfo}
+            className="absolute inset-0 cursor-pointer rounded-xl outline-none"
+            aria-label="Group info"
+            title="Group settings"
+          />
+          <span className="pointer-events-none flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-xs font-semibold text-accent">
+            {groupInitials(group.name)}
+          </span>
+          <div className="pointer-events-none min-w-0 flex-1">
+            <h2 className="truncate text-sm font-semibold">{group.name}</h2>
+            <p className="truncate text-[11px] text-muted">
+              {group.members.length} {group.members.length === 1 ? 'member' : 'members'}
+              {group.description ? ` · ${group.description}` : ''}
+            </p>
+          </div>
         </div>
         <span className="hidden items-center gap-1.5 rounded-full border border-line px-2.5 py-1.5 text-[10px] text-accent sm:inline-flex">
           End-to-end encrypted
         </span>
-        {headerActions}
       </header>
 
       <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-10 sm:py-7">

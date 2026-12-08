@@ -1363,7 +1363,14 @@ describe('Chat', () => {
       await settle();
       await settle();
 
-      click(button('Group info'));
+      // The group's name in the header opens its settings.
+      const header = button('Group info');
+      expect(header.parentElement?.querySelector('h2')?.textContent).toBe('Book club');
+      expect(header.parentElement?.textContent).toContain('3 members');
+      click(header);
+      expect(root.ownerDocument.querySelector('[role="dialog"]')?.textContent).toContain(
+        'Book club'
+      );
       const panel = root.ownerDocument.querySelector('[aria-label="Group members"]');
       if (!panel) throw new Error('Missing member list');
       const rows = [...panel.querySelectorAll('li')].map((item) => item.textContent);

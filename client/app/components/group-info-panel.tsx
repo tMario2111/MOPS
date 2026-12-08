@@ -63,14 +63,14 @@ function GroupInfoEditor({
   return (
     <form className="min-w-0 flex-1" onSubmit={(event) => void submit(event)}>
       <input
-        className="h-9 w-full rounded-lg border border-line bg-field px-3 text-sm outline-none focus:border-accent"
+        className="h-10 w-full rounded-lg border border-line bg-field px-3 text-sm outline-none focus:border-accent"
         value={name}
         maxLength={MAX_GROUP_NAME_LENGTH}
         onChange={(event) => setName(event.currentTarget.value)}
         aria-label="Group name"
       />
       <textarea
-        className="mt-2 w-full resize-none rounded-lg border border-line bg-field px-3 py-2 text-xs outline-none focus:border-accent"
+        className="mt-2 w-full resize-none rounded-lg border border-line bg-field px-3 py-2 text-sm outline-none focus:border-accent"
         rows={3}
         value={description}
         maxLength={MAX_GROUP_DESCRIPTION_LENGTH}
@@ -79,7 +79,7 @@ function GroupInfoEditor({
         placeholder="Description"
       />
       {error && (
-        <p className="mt-1 text-xs text-danger" role="alert">
+        <p className="mt-1 text-sm text-danger" role="alert">
           {error}
         </p>
       )}
@@ -87,14 +87,14 @@ function GroupInfoEditor({
         <button
           type="submit"
           disabled={isSaving}
-          className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+          className="rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
         >
           {isSaving ? 'Saving…' : 'Save'}
         </button>
         <button
           type="button"
           onClick={onDone}
-          className="rounded-lg px-3 py-1.5 text-xs text-muted hover:bg-field hover:text-fg"
+          className="rounded-lg px-3.5 py-2 text-sm text-muted hover:bg-field hover:text-fg"
         >
           Cancel
         </button>
@@ -139,26 +139,26 @@ function AddMembersSection({
       <button
         type="button"
         onClick={() => setIsOpen(true)}
-        className="mt-4 w-full rounded-lg border border-line px-3 py-2 text-xs text-fg hover:bg-field"
+        className="mt-4 w-full rounded-lg border border-line px-3 py-2.5 text-sm text-fg hover:bg-field"
       >
         Add members
       </button>
     );
   }
   return (
-    <section className="mt-4 rounded-lg border border-line p-3" aria-label="Add members">
-      <p className="text-xs font-medium">Add friends</p>
-      <p className="mt-1 text-[11px] leading-4 text-muted">
+    <section className="mt-4 rounded-lg border border-line p-4" aria-label="Add members">
+      <p className="text-sm font-medium">Add friends</p>
+      <p className="mt-1 text-xs leading-4 text-muted">
         New members cannot read messages sent before they join.
       </p>
-      <ul className="mt-2 max-h-48 overflow-y-auto">
+      <ul className="mt-2 max-h-64 overflow-y-auto">
         {candidates.length === 0 ? (
-          <li className="py-2 text-xs text-muted">All your friends are already in this group.</li>
+          <li className="py-2 text-sm text-muted">All your friends are already in this group.</li>
         ) : (
           candidates.map((candidate) => (
             <li key={candidate.id}>
               <label
-                className={`flex items-center gap-3 rounded-lg px-2 py-1.5 text-sm ${
+                className={`flex items-center gap-3 rounded-lg px-2 py-2 text-sm ${
                   candidate.selectable ? 'cursor-pointer hover:bg-field' : 'opacity-60'
                 }`}
               >
@@ -175,16 +175,14 @@ function AddMembersSection({
                   }
                 />
                 <span className="min-w-0 flex-1 truncate">{candidate.username}</span>
-                {!candidate.selectable && (
-                  <span className="text-[10px] text-danger">Keys changed</span>
-                )}
+                {!candidate.selectable && <span className="text-xs text-danger">Keys changed</span>}
               </label>
             </li>
           ))
         )}
       </ul>
       {error && (
-        <p className="mt-2 text-xs text-danger" role="alert">
+        <p className="mt-2 text-sm text-danger" role="alert">
           {error}
         </p>
       )}
@@ -193,14 +191,14 @@ function AddMembersSection({
           type="button"
           onClick={() => void add()}
           disabled={isAdding}
-          className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+          className="rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
         >
           {isAdding ? 'Adding…' : 'Add selected'}
         </button>
         <button
           type="button"
           onClick={() => setIsOpen(false)}
-          className="rounded-lg px-3 py-1.5 text-xs text-muted hover:bg-field hover:text-fg"
+          className="rounded-lg px-3.5 py-2 text-sm text-muted hover:bg-field hover:text-fg"
         >
           Cancel
         </button>
@@ -304,13 +302,13 @@ export function GroupInfoPanel({
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-black/50">
       <aside
-        className="flex h-full w-full max-w-sm flex-col border-l border-line bg-card shadow-card"
+        className="flex h-full w-full max-w-md flex-col border-l border-line bg-card shadow-card"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleID}
       >
-        <header className="flex items-start gap-3 border-b border-line p-5">
-          <span className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-sm font-semibold text-accent">
+        <header className="flex items-start gap-3 border-b border-line p-6">
+          <span className="flex size-16 shrink-0 items-center justify-center rounded-2xl bg-accent-soft text-base font-semibold text-accent">
             {groupInitials(group.name)}
           </span>
           {isEditing && onSaveInfo ? (
@@ -321,21 +319,21 @@ export function GroupInfoPanel({
             />
           ) : (
             <div className="min-w-0 flex-1">
-              <h2 id={titleID} className="break-words text-base font-semibold">
+              <h2 id={titleID} className="break-words text-xl font-semibold">
                 {group.name}
               </h2>
               {group.description ? (
-                <p className="mt-1 whitespace-pre-line break-words text-xs leading-5 text-muted">
+                <p className="mt-1 whitespace-pre-line break-words text-sm leading-5 text-muted">
                   {group.description}
                 </p>
               ) : (
-                <p className="mt-1 text-xs text-muted">No description</p>
+                <p className="mt-1 text-sm text-muted">No description</p>
               )}
               {isAdmin && onSaveInfo && (
                 <button
                   type="button"
                   onClick={() => setIsEditing(true)}
-                  className="mt-2 rounded-lg border border-line px-2.5 py-1 text-[11px] text-muted hover:bg-field hover:text-fg"
+                  className="mt-2 rounded-lg border border-line px-3 py-1.5 text-xs text-muted hover:bg-field hover:text-fg"
                 >
                   Edit name and description
                 </button>
@@ -346,14 +344,14 @@ export function GroupInfoPanel({
             ref={closeButton}
             type="button"
             onClick={onClose}
-            className="rounded-lg px-2 py-1 text-sm text-muted hover:bg-field hover:text-fg"
+            className="rounded-lg px-2.5 py-1.5 text-base text-muted hover:bg-field hover:text-fg"
             aria-label="Close group info"
           >
             ✕
           </button>
         </header>
-        <div className="flex-1 overflow-y-auto p-5">
-          <h3 className="text-xs font-semibold uppercase tracking-[0.12em] text-muted">
+        <div className="flex-1 overflow-y-auto p-6">
+          <h3 className="text-sm font-semibold uppercase tracking-[0.12em] text-muted">
             {group.members.length} {group.members.length === 1 ? 'member' : 'members'}
           </h3>
           <ul className="mt-3 space-y-1" aria-label="Group members">
@@ -361,21 +359,21 @@ export function GroupInfoPanel({
               const isSelf = member.id === viewerID;
               const status = isSelf ? null : keyStatusOf(member.id);
               return (
-                <li key={member.id} className="flex items-center gap-3 rounded-lg px-2 py-2">
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent">
+                <li key={member.id} className="flex items-center gap-3 rounded-lg px-2 py-2.5">
+                  <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
                     {member.username.slice(0, 2).toUpperCase()}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-1.5 text-sm">
+                    <span className="flex items-center gap-1.5 text-base">
                       <span className="truncate font-medium">{member.username}</span>
-                      {isSelf && <span className="text-[11px] text-muted">(you)</span>}
+                      {isSelf && <span className="text-xs text-muted">(you)</span>}
                       {member.role === 'admin' && (
-                        <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[9px] font-medium uppercase text-accent">
+                        <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium uppercase text-accent">
                           Admin
                         </span>
                       )}
                     </span>
-                    <span className="block text-[10px] text-muted">
+                    <span className="block text-xs text-muted">
                       {formatJoined(member.joined_at)}
                     </span>
                   </span>
@@ -396,7 +394,7 @@ export function GroupInfoPanel({
                           ? `Confirm removing ${member.username}`
                           : `Remove ${member.username}`
                       }
-                      className={`rounded-lg px-2 py-1 text-[10px] transition disabled:opacity-50 ${
+                      className={`rounded-lg px-2 py-1 text-xs transition disabled:opacity-50 ${
                         confirmingRemoval === member.id
                           ? 'bg-danger/15 text-danger'
                           : 'text-muted hover:bg-field hover:text-danger'
@@ -414,7 +412,7 @@ export function GroupInfoPanel({
             })}
           </ul>
           {memberError && (
-            <p className="mt-2 text-xs text-danger" role="alert">
+            <p className="mt-2 text-sm text-danger" role="alert">
               {memberError}
             </p>
           )}
@@ -422,16 +420,16 @@ export function GroupInfoPanel({
             <AddMembersSection candidates={addCandidates} onAdd={onAddMembers} />
           )}
           {!isAdmin && (
-            <p className="mt-4 text-[11px] leading-5 text-muted">
+            <p className="mt-4 text-xs leading-5 text-muted">
               Only admins can change the group or its members.
             </p>
           )}
           {children}
         </div>
         {onLeave && (
-          <footer className="border-t border-line p-5">
+          <footer className="border-t border-line p-6">
             {leaveState === 'confirming' && (
-              <p className="mb-2 text-[11px] leading-4 text-muted">
+              <p className="mb-2 text-xs leading-4 text-muted">
                 You will stop receiving this group&apos;s messages and lose access to its history.
                 {isAdmin &&
                   group.members.filter((member) => member.role === 'admin').length === 1 &&
@@ -440,7 +438,7 @@ export function GroupInfoPanel({
               </p>
             )}
             {leaveError && (
-              <p className="mb-2 text-xs text-danger" role="alert">
+              <p className="mb-2 text-sm text-danger" role="alert">
                 {leaveError}
               </p>
             )}
@@ -449,7 +447,7 @@ export function GroupInfoPanel({
                 type="button"
                 onClick={() => void leave()}
                 disabled={leaveState === 'leaving'}
-                className="flex-1 rounded-lg border border-danger/40 px-3 py-2 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
+                className="flex-1 rounded-lg border border-danger/40 px-3 py-2.5 text-sm font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
               >
                 {leaveState === 'leaving'
                   ? 'Leaving…'
@@ -461,7 +459,7 @@ export function GroupInfoPanel({
                 <button
                   type="button"
                   onClick={() => setLeaveState('idle')}
-                  className="rounded-lg px-3 py-2 text-xs text-muted hover:bg-field hover:text-fg"
+                  className="rounded-lg px-3 py-2 text-sm text-muted hover:bg-field hover:text-fg"
                 >
                   Stay
                 </button>

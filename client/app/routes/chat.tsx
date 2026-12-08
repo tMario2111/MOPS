@@ -1909,16 +1909,7 @@ export default function Chat() {
                     withLatestMessage(current, selectedGroup.id, message, text)
                   )
                 }
-                headerActions={
-                  <button
-                    type="button"
-                    onClick={() => setGroupInfoID(selectedGroup.id)}
-                    className="rounded-lg border border-line px-2.5 py-1.5 text-[11px] text-muted transition hover:bg-field hover:text-fg"
-                    aria-label="Group info"
-                  >
-                    Info
-                  </button>
-                }
+                onOpenInfo={() => setGroupInfoID(selectedGroup.id)}
                 onStale={() => void reloadLists()}
                 onUnauthorized={leaveToLogin}
               />
