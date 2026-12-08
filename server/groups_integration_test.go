@@ -297,3 +297,39 @@ func TestIntegrationDirectChatsStillWorkNextToGroups(t *testing.T) {
 		t.Fatalf("bob's conversations = %v", types)
 	}
 }
+
+// createTestGroup creates a group owned by admin and returns its ID.
+func (env *integrationEnv) createTestGroup(admin uuid.UUID, members ...uuid.UUID) uuid.UUID {
+	env.t.Helper()
+	groupID := uuid.New()
+	ids := make([]string, 0, len(members))
+	for _, id := range members {
+		ids = append(ids, id.String())
+	}
+	env.expect(admin, http.MethodPost, "/api/groups", createGroupRequest{
+		ChatID:      groupID.String(),
+		MemberIDs:   ids,
+		WrappedKeys: testWrappedKeys(append([]uuid.UUID{admin}, members...)...),
+		Info:        testGroupInfo(),
+	}, http.StatusCreated)
+	return groupID
+}
+
+func TestIntegrationGroupInfoEditing(t *testing.T) {
+	env := newIntegrationEnv(t)
+	alice, bob, mallory := env.createUser("alice"), env.createUser("bob"), env.createUser("mallory")
+	env.befriend(alice, bob)
+	groupID := env.createTestGroup(alice, bob)
+	base := "/api/groups/" + groupID.String()
+
+	info := testGroupInfo()
+	env.expect(bob, http.MethodPut, base+"/info", updateGroupInfoRequest{ExpectedEpoch: 1, Info: info}, http.StatusForbidden)
+	env.expect(mallory, http.MethodPut, base+"/info", updateGroupInfoRequest{ExpectedEpoch: 1, Info: info}, http.StatusNotFound)
+	env.expect(alice, http.MethodPut, base+"/info", updateGroupInfoRequest{ExpectedEpoch: 2, Info: info}, http.StatusConflict)
+	env.expect(alice, http.MethodPut, base+"/info", updateGroupInfoRequest{ExpectedEpoch: 1, Info: info}, http.StatusOK)
+
+	stored := env.expect(bob, http.MethodGet, base, nil, http.StatusOK)["info"].(map[string]any)
+	if stored["ciphertext"] != info.Ciphertext || stored["updated_by"] != alice.String() || stored["epoch"] != float64(1) {
+		t.Fatalf("stored info = %v", stored)
+	}
+}

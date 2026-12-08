@@ -505,3 +505,70 @@ func TestGetGroupListsMembersAndFormerMembers(t *testing.T) {
 		t.Fatalf("unexpected former members: %+v", response.FormerMembers)
 	}
 }
+
+func groupInfoBody(t *testing.T, expectedEpoch int) string {
+	t.Helper()
+	body, err := json.Marshal(updateGroupInfoRequest{ExpectedEpoch: expectedEpoch, Info: validGroupInfo()})
+	if err != nil {
+		t.Fatalf("encode body: %v", err)
+	}
+	return string(body)
+}
+
+func TestUpdateGroupInfoByAdminNotifiesMembers(t *testing.T) {
+	handler, mock := newSQLMockGroupsHandler(t)
+	admin, member, chatID := uuid.New(), uuid.New(), uuid.New()
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "chats" .*FOR UPDATE`).WillReturnRows(groupChatRow(chatID, admin, 2, false))
+	mock.ExpectQuery(`SELECT .* FROM "chat_members"`).WillReturnRows(groupMemberRow(chatID, admin, groupRoleAdmin, 1))
+	mock.ExpectExec(`UPDATE "chats" .*SET encrypted_info = .*info_epoch = 2.*info_updated_by = '` + admin.String()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT "chat_member"."user_id" FROM "chat_members"`).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(admin).AddRow(member))
+	mock.ExpectCommit()
+	client := newRealtimeClient(member, "session")
+	handler.hub.add(client)
+
+	recorder := callGroupHandler(
+		t, handler.updateInfo, http.MethodPut, "/api/groups/"+chatID.String()+"/info",
+		groupInfoBody(t, 2), admin, gin.Param{Key: "id", Value: chatID.String()},
+	)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"epoch":2`) {
+		t.Fatalf("status = %d, response = %s", recorder.Code, recorder.Body.String())
+	}
+	if events := drainGroupEvents(t, client); len(events) != 1 || events[0] != groupChangedEventTyp {
+		t.Fatalf("member events = %v", events)
+	}
+}
+
+func TestUpdateGroupInfoRefusesMembersAndStaleEpochs(t *testing.T) {
+	cases := []struct {
+		name     string
+		role     string
+		epoch    int
+		rotation bool
+		status   int
+	}{
+		{"member", groupRoleMember, 2, false, http.StatusForbidden},
+		{"stale epoch", groupRoleAdmin, 1, false, http.StatusConflict},
+		{"rotation pending", groupRoleAdmin, 2, true, http.StatusConflict},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, mock := newSQLMockGroupsHandler(t)
+			userID, chatID := uuid.New(), uuid.New()
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT .* FROM "chats"`).WillReturnRows(groupChatRow(chatID, userID, 2, tc.rotation))
+			mock.ExpectQuery(`SELECT .* FROM "chat_members"`).WillReturnRows(groupMemberRow(chatID, userID, tc.role, 1))
+			mock.ExpectRollback()
+
+			recorder := callGroupHandler(
+				t, handler.updateInfo, http.MethodPut, "/api/groups/"+chatID.String()+"/info",
+				groupInfoBody(t, tc.epoch), userID, gin.Param{Key: "id", Value: chatID.String()},
+			)
+			if recorder.Code != tc.status {
+				t.Fatalf("status = %d, response = %s", recorder.Code, recorder.Body.String())
+			}
+		})
+	}
+}

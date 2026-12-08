@@ -258,6 +258,79 @@ func (h *groupsHandler) get(c *gin.Context) {
 	})
 }
 
+type updateGroupInfoRequest struct {
+	ExpectedEpoch int            `json:"expected_epoch"`
+	Info          groupInfoInput `json:"info"`
+}
+
+// PUT /api/groups/:id/info replaces the encrypted name and description. Only
+// admins may change them, and the info must be encrypted for the current epoch.
+func (h *groupsHandler) updateInfo(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	var input updateGroupInfoRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := validateGroupInfo(input.Info); err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not update group")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	member, chat, ok := h.requireGroupMember(c, ctx, tx, userID, chatID, true)
+	if !ok {
+		return
+	}
+	if member.Role != groupRoleAdmin {
+		respondError(c, http.StatusForbidden, "only group admins can change the group info")
+		return
+	}
+	if chat.RotationRequired || input.ExpectedEpoch != chat.CurrentEpoch {
+		respondError(c, http.StatusConflict, "the group changed; reload and try again")
+		return
+	}
+	epoch := chat.CurrentEpoch
+	if _, err := tx.NewUpdate().Model((*Chat)(nil)).
+		Set("encrypted_info = ?", input.Info.Ciphertext).
+		Set("info_nonce = ?", input.Info.Nonce).
+		Set("info_signature = ?", input.Info.Signature).
+		Set("info_epoch = ?", epoch).
+		Set("info_updated_by = ?", userID).
+		Where("id = ?", chatID).
+		Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not update group")
+		return
+	}
+	recipients, err := activeGroupMembers(ctx, tx, chatID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not fetch group members")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not update group")
+		return
+	}
+	h.publishGroupChanged(chatID, recipients...)
+	c.JSON(http.StatusOK, gin.H{
+		"info": groupInfoResponse{
+			Ciphertext: input.Info.Ciphertext, Nonce: input.Info.Nonce, Signature: input.Info.Signature,
+			Epoch: epoch, UpdatedBy: userID.String(),
+		},
+	})
+}
+
 // GET /api/groups/:id/key
 func (h *groupsHandler) getEpochKey(c *gin.Context) {
 	userID := c.MustGet("user_id").(uuid.UUID)

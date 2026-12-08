@@ -1386,6 +1386,78 @@ describe('Chat', () => {
       expect(root.ownerDocument.querySelector('[aria-label="Group members"]')).toBeNull();
     });
 
+    async function openGroupInfo(role = 'admin') {
+      mocks.conversations = [{ ...groupItem('group-1', 'Book club'), role }];
+      groupDetails['group-1'] = { ...groupDetail('group-1', 'Book club'), role };
+      const root = mountChat();
+      await settle();
+      await settle();
+      click(button('Group info'));
+      return root;
+    }
+
+    it('lets an admin edit the encrypted group info', async () => {
+      const root = await openGroupInfo();
+      click(button('Edit name and description'));
+      const body = root.ownerDocument.body;
+      const name = body.querySelector<HTMLInputElement>('aside [aria-label="Group name"]')!;
+      setInputValue(name, '   ');
+      await submit(name.form!);
+      expect(body.textContent).toContain('Enter a group name.');
+
+      setInputValue(name, 'Reading circle');
+      mocks.conversations = [groupItem('group-1', 'Reading circle')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Reading circle');
+      await submit(name.form!);
+      await settle();
+      await settle();
+
+      expect(mocks.encryptGroupInfo).toHaveBeenLastCalledWith(
+        { name: 'Reading circle', description: 'Weekly plans' },
+        'group-1',
+        1,
+        currentUser.id,
+        expect.any(Uint8Array),
+        expect.any(Uint8Array)
+      );
+      expect(mocks.apiRequest).toHaveBeenCalledWith('/api/groups/group-1/info', {
+        method: 'PUT',
+        body: {
+          expected_epoch: 1,
+          info: { ciphertext: 'info-ciphertext', nonce: 'info-nonce', signature: 'info-signature' },
+        },
+      });
+      expect(root.querySelector('h2')?.textContent).toBe('Reading circle');
+      expect(body.querySelector('aside [aria-label="Group name"]')).toBeNull();
+    });
+
+    it('asks to retry when the group changed during an edit', async () => {
+      const root = await openGroupInfo();
+      const base = mocks.apiRequest.getMockImplementation();
+      mocks.apiRequest.mockImplementation(
+        (path: string, options?: { body?: Record<string, unknown> }) =>
+          path === '/api/groups/group-1/info'
+            ? Promise.reject(new ApiError('the group changed', 409))
+            : (base?.(path, options) as Promise<unknown>)
+      );
+      click(button('Edit name and description'));
+      const name = root.ownerDocument.body.querySelector<HTMLInputElement>(
+        'aside [aria-label="Group name"]'
+      )!;
+      await submit(name.form!);
+      await settle();
+
+      expect(root.ownerDocument.body.textContent).toContain(
+        'The group changed while you were editing.'
+      );
+    });
+
+    it('does not offer editing to members', async () => {
+      const root = await openGroupInfo('member');
+      expect(root.ownerDocument.body.textContent).toContain('Only admins can change the group');
+      expect(() => button('Edit name and description')).toThrow();
+    });
+
     it('creates a group with chosen friends and opens it', async () => {
       vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-0000000000aa');
       const root = mountChat();

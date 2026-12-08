@@ -29,6 +29,7 @@ member, so that outsiders cannot tell whether a group exists.
 | --- | --- |
 | `POST /api/groups` | Create a group |
 | `GET /api/groups/:id` | Encrypted info, members with their public keys, former members, epoch state |
+| `PUT /api/groups/:id/info` | Admins change the encrypted name and description |
 | `GET /api/groups/:id/key?epoch=` | The caller's sealed chat key for an epoch |
 | `GET /api/groups/:id/messages` | History, with the same paging as direct conversations |
 | `POST /api/groups/:id/messages` | Send an encrypted message |
@@ -83,6 +84,24 @@ Members who left are returned separately as `former_members`, only so that their
 earlier messages can still be verified. The group info panel in the chat page
 lists the members with admins first, marks the viewer and shows each member's
 key verification status; selecting it opens the safety number.
+
+### Editing the name and description
+
+An admin's browser encrypts and signs the new info for the current epoch and
+sends
+
+```json
+{ "expected_epoch": 3, "info": { "ciphertext": "...", "nonce": "...", "signature": "..." } }
+```
+
+Members get `403`. The server answers `409` if the epoch moved on or a key
+rotation is pending, so the info is always readable with the current key; the
+client reloads and asks the admin to save again. Members are notified with
+`group_changed`. Avatars are not supported yet, as there is no media storage.
+
+The signature shows which member wrote the info. The server, not the signature,
+enforces that only admins can change it: a key rotation by any member re-signs
+the same info (see below).
 
 ## History visibility
 

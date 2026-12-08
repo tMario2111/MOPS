@@ -32,6 +32,7 @@ import { clearActivePrivateKeys, getActivePrivateKeys } from '../lib/crypto-sess
 import { encryptGroupInfo, wrapGroupKey, type GroupInfo } from '../lib/group-crypto';
 import {
   decryptGroupMessage,
+  getGroupKey,
   loadGroup,
   UNREADABLE_MESSAGE,
   type GroupConversation,
@@ -1202,6 +1203,58 @@ export default function Chat() {
     }
   }
 
+  async function handleUpdateGroupInfo(group: GroupConversation, info: GroupInfo) {
+    const privateKeys = getActivePrivateKeys();
+    if (!user || !accountKeys || !privateKeys) {
+      leaveToLogin();
+      return;
+    }
+    const viewer = {
+      id: user.id,
+      public_key: accountKeys.public_key,
+      signing_public_key: accountKeys.signing_public_key,
+    };
+    try {
+      const key = await getGroupKey(
+        group.id,
+        group.current_epoch,
+        viewer,
+        privateKeys.x25519PrivateKey,
+        keyCache.current
+      );
+      const encrypted = await encryptGroupInfo(
+        info,
+        group.id,
+        group.current_epoch,
+        user.id,
+        key,
+        privateKeys.ed25519PrivateKey
+      );
+      await apiRequest(`/api/groups/${encodeURIComponent(group.id)}/info`, {
+        method: 'PUT',
+        body: {
+          expected_epoch: group.current_epoch,
+          info: {
+            ciphertext: encrypted.ciphertext,
+            nonce: encrypted.nonce,
+            signature: encrypted.signature,
+          },
+        },
+      });
+      await reloadLists();
+    } catch (updateError) {
+      if (updateError instanceof ApiError && updateError.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      if (updateError instanceof ApiError && updateError.status === 409) {
+        await reloadLists();
+        throw new Error('The group changed while you were editing. Try again.');
+      }
+      throw updateError;
+    }
+  }
+
   async function handleCreateGroup(info: GroupInfo, memberIDs: string[]) {
     const privateKeys = getActivePrivateKeys();
     if (!user || !accountKeys || !privateKeys) {
@@ -1741,6 +1794,7 @@ export default function Chat() {
           keyStatusOf={(memberID) => keyStatusOf(contactsByID.get(memberID))}
           onVerify={setVerifyingContactID}
           onClose={() => setGroupInfoID(null)}
+          onSaveInfo={(info) => handleUpdateGroupInfo(selectedGroup, info)}
         />
       )}
       {isCreatingGroup && (
