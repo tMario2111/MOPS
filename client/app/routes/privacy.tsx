@@ -16,14 +16,15 @@ export function meta() {
 const encrypted = [
   'The text of your messages. It is encrypted in your browser before it is sent, and only the browsers of the people in the conversation can decrypt it.',
   'The keys that encrypt each conversation. The server stores them only in encrypted form.',
+  'The name and description of your groups.',
   'Your private keys. They are created in your browser and stored on the server only after being encrypted with a key derived from your password.',
   'Your password. It is never sent to the server, so the server cannot read or recover it.',
 ];
 
 const visible = [
-  'Your username, email address, public keys, and when you created your account.',
+  'Your username, email address, public keys, and when you created your account. Others can find you by your exact email address only if you turn that on in your account.',
   'Who your friends are, and the friend requests you send and receive.',
-  'Who talks to whom: which conversations exist and who is in each one.',
+  'Who talks to whom: which conversations and groups exist, who is in each one, who the group admins are, and when people join or leave.',
   'When each message is sent, who sent it, and how large it is.',
   'When you sign in, when you use the app, and when you are connected to receive messages.',
   'Your IP address and the requests your browser makes, which the server writes to its logs.',
@@ -33,7 +34,7 @@ const visible = [
 const limits = [
   {
     title: 'No forward secrecy.',
-    text: 'Each conversation uses one key for all of its messages. If that key is ever exposed, every message in the conversation can be read, including older ones. If your password and your encrypted private keys are exposed together, all of your conversations can be read.',
+    text: 'Each conversation uses one key for all of its messages, and a group gets a new key only when its members change. If a key is ever exposed, every message encrypted with it can be read, including older ones. If your password and your encrypted private keys are exposed together, all of your conversations can be read.',
   },
   {
     title: 'You trust the server for public keys.',

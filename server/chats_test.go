@@ -35,6 +35,13 @@ func newSQLMockChatsHandler(t *testing.T) (*chatsHandler, sqlmock.Sqlmock) {
 	return newChatsHandler(db), mock
 }
 
+// expectNoGroupConversations answers the group part of GET /api/chats with no
+// groups.
+func expectNoGroupConversations(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT c.id AS chat_id, c.current_epoch, c.rotation_required`).
+		WillReturnRows(sqlmock.NewRows([]string{"chat_id"}))
+}
+
 func callChatHandler(
 	t *testing.T,
 	handler gin.HandlerFunc,
@@ -193,6 +200,7 @@ func TestListConversationsReturnsCiphertextOnlyPreview(t *testing.T) {
 			createdAt, int64(4),
 		),
 	)
+	expectNoGroupConversations(mock)
 
 	handler := newChatsHandler(db)
 	recorder := httptest.NewRecorder()
@@ -245,6 +253,7 @@ func TestListConversationsReturnsInteractionStatusWithoutLatestMessage(t *testin
 		)
 	}
 	mock.ExpectQuery(`WITH viewer AS .*SELECT c.id AS chat_id`).WillReturnRows(rows)
+	expectNoGroupConversations(mock)
 
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)

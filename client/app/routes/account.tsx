@@ -10,6 +10,7 @@ interface CurrentUser {
   username: string;
   email: string;
   totp_enabled: boolean;
+  email_discoverable?: boolean;
 }
 
 interface TOTPSetup {
@@ -108,6 +109,10 @@ export default function Account() {
                 <dd className="break-all text-right">{user.id}</dd>
               </div>
             </dl>
+            <EmailDiscoverySetting
+              enabled={user.email_discoverable ?? false}
+              onEnabledChange={(enabled) => setUser({ ...user, email_discoverable: enabled })}
+            />
             <TOTPSettings
               enabled={user.totp_enabled}
               onEnabledChange={(enabled) => setUser({ ...user, totp_enabled: enabled })}
@@ -368,4 +373,71 @@ function toTOTPSettingsMessage(error: unknown, action: 'setup' | 'enable' | 'dis
   }
   if (error instanceof Error) return error.message;
   return `Could not ${action} two-factor authentication. Please try again.`;
+}
+
+/** Opt-in to being found by the exact email address (#49). */
+function EmailDiscoverySetting({
+  enabled,
+  onEnabledChange,
+}: {
+  enabled: boolean;
+  onEnabledChange: (enabled: boolean) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function toggle() {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await apiRequest<{ email_discoverable: boolean }>(
+        '/api/users/me/discoverability',
+        { method: 'PUT', body: { email_discoverable: !enabled } }
+      );
+      onEnabledChange(result.email_discoverable);
+    } catch (toggleError) {
+      setError(toggleError instanceof Error ? toggleError.message : 'Could not save this setting.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="space-y-3 rounded-md border border-slate-200 p-4">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="font-semibold" id="email-discovery-label">
+            Let people find me by email
+          </h2>
+          <p className="mt-1 text-sm text-slate-600">
+            {enabled
+              ? 'Anyone who types your exact email address can find your username.'
+              : 'Only your username can be searched. Your email is never shown to others.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-labelledby="email-discovery-label"
+          disabled={busy}
+          onClick={() => void toggle()}
+          className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${
+            enabled ? 'bg-slate-900' : 'bg-slate-300'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 size-5 rounded-full bg-white transition ${
+              enabled ? 'left-[22px]' : 'left-0.5'
+            }`}
+          />
+        </button>
+      </div>
+      {error && (
+        <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
 }

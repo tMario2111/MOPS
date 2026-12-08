@@ -37,6 +37,14 @@ func main() {
 		log.Fatal("block index initialization failed: ", err)
 	}
 
+	if err := ensureGroupSchema(ctx, db); err != nil {
+		log.Fatal("group schema initialization failed: ", err)
+	}
+
+	if err := ensureEmailDiscoverySchema(ctx, db); err != nil {
+		log.Fatal("email discoverability initialization failed: ", err)
+	}
+
 	if err := ensureUserSearchIndex(ctx, db); err != nil {
 		log.Fatal("user search index initialization failed: ", err)
 	}
@@ -75,6 +83,7 @@ func main() {
 
 	usersHandler := newUsersHandler(db)
 	protected.GET("/users/search", usersHandler.search)
+	protected.PUT("/users/me/discoverability", usersHandler.setDiscoverability)
 	registerBlockRoutes(protected, blocksHandler)
 
 	protected.GET("/auth/me", auth.currentUser)
@@ -102,6 +111,9 @@ func main() {
 	protected.POST("/chats/:id/attachments", chatsHandler.uploadEncryptedImage)
 	protected.GET("/chats/:id/attachments/:blobId",chatsHandler.downloadEncryptedAttachment)
 
+	groupsHandler := newGroupsHandler(db, hub)
+	registerGroupRoutes(protected, groupsHandler)
+
 	addr := os.Getenv("HTTP_ADDR")
 	if addr == "" {
 		addr = ":8080"
@@ -118,6 +130,19 @@ func registerBlockRoutes(router *gin.RouterGroup, handler *blocksHandler) {
 	router.POST("/users/:id/block", handler.block)
 	router.GET("/blocks", handler.list)
 	router.DELETE("/blocks/:id", handler.unblock)
+}
+
+func registerGroupRoutes(router *gin.RouterGroup, handler *groupsHandler) {
+	router.POST("/groups", handler.create)
+	router.GET("/groups/:id", handler.get)
+	router.PUT("/groups/:id/info", handler.updateInfo)
+	router.POST("/groups/:id/members", handler.addMembers)
+	router.DELETE("/groups/:id/members/:userId", handler.removeMember)
+	router.POST("/groups/:id/leave", handler.leave)
+	router.POST("/groups/:id/rotate", handler.rotate)
+	router.GET("/groups/:id/key", handler.getEpochKey)
+	router.GET("/groups/:id/messages", handler.listMessages)
+	router.POST("/groups/:id/messages", handler.sendMessage)
 }
 
 func clientOrigin() string {

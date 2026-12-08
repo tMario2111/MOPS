@@ -504,10 +504,11 @@ func (h *authHandler) currentUser(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"id":           user.ID.String(),
-		"username":     user.Username,
-		"email":        user.Email,
-		"totp_enabled": user.TOTPSecretEncrypted != nil && *user.TOTPSecretEncrypted != "",
+		"id":                 user.ID.String(),
+		"username":           user.Username,
+		"email":              user.Email,
+		"totp_enabled":       user.TOTPSecretEncrypted != nil && *user.TOTPSecretEncrypted != "",
+		"email_discoverable": user.EmailDiscoverable,
 	})
 }
 

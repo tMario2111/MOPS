@@ -53,6 +53,37 @@ requires signing in again to restore them.
 The [in-app privacy summary](../architecture/privacy-summary.md) explains these
 properties, the visible metadata, and the absence of forward secrecy to users.
 
+## Group conversations
+
+Groups use the same chat keys, wrapping and message format as direct
+conversations; see [groups](../architecture/groups.md) for the API.
+
+- The creator's browser creates the epoch 1 chat key and seals one copy to each
+  member, the creator included.
+- Message keys, encryption, associated data and signatures are exactly those of
+  direct conversations. The recipient verifies each message against the
+  sender's Ed25519 key from the group's member list.
+
+### Group info
+
+The group name and description are encrypted so the server cannot read them.
+The browser serialises `{"name": ..., "description": ...}` as JSON and encrypts
+it with XChaCha20-Poly1305 under an info key derived with HKDF-SHA256:
+
+- Input key material: the chat key of the epoch named in `info_epoch`.
+- Salt: that epoch as its decimal UTF-8 string.
+- Info: `mops/group-info/v1/<chat_id>`.
+
+A separate key keeps the info and messages from ever sharing a key and nonce.
+Associated data is the compact JSON array `[chat_id, epoch]`. The member who
+wrote it signs the compact JSON array
+`["mops/group-info/v1", chat_id, epoch, updated_by, nonce, ciphertext]` with
+their Ed25519 key. Members verify the signature against `updated_by`'s key
+before decrypting, so the server can neither read nor forge the name.
+
+Names are 1–64 characters and descriptions at most 500, checked by the client;
+the server only limits the ciphertext to 8 KB.
+
 ## Contact identity verification
 
 Covers `FR-KEY-10` and `NFR-SEC-08`. The server distributes every user's public

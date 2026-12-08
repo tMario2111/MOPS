@@ -71,4 +71,25 @@ describe('UserSearch', () => {
     click(selectButton);
     expect(onSelect).toHaveBeenCalledWith(user);
   });
+
+  it('searches by exact email and explains when nobody is found', async () => {
+    vi.useFakeTimers();
+    mocks.apiRequest.mockReset().mockResolvedValue({ users: [] });
+    const result = render(<UserSearch inputId="user-search" />);
+    container = result.container;
+
+    const input = container.querySelector<HTMLInputElement>('#user-search');
+    if (!input) throw new Error('Missing user search input');
+    expect(input.maxLength).toBe(254);
+    setInputValue(input, ' Dave@Example.test ');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await settle();
+
+    expect(mocks.apiRequest).toHaveBeenCalledWith('/api/users/search?q=dave%40example.test', {
+      method: 'GET',
+    });
+    expect(container.textContent).toContain('People choose whether others can find them by email.');
+  });
 });
