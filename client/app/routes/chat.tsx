@@ -72,6 +72,8 @@ interface ChatMessage {
   server_seq: number;
 }
 
+type ChatInteractionStatus = 'allowed' | 'blocked_by_you' | 'blocked_you' | 'not_friends';
+
 interface ChatConversation {
   id: string;
   peer_id: string;
@@ -79,6 +81,7 @@ interface ChatConversation {
   peer_public_key: string;
   peer_signing_public_key: string;
   current_epoch: number;
+  interaction_status: ChatInteractionStatus;
   latest_message: ChatMessage | null;
   preview: string;
 }
@@ -495,8 +498,18 @@ export default function Chat() {
     contact && contactKeys ? contactKeyStatus(contactKeys, contact.id, contact.keys) : null;
   const selectedContact = selectedPeerID ? contactsByID.get(selectedPeerID) : undefined;
   const selectedKeyStatus = keyStatusOf(selectedContact);
+  const interactionNotice =
+    selectedConversation?.interaction_status === 'blocked_by_you'
+      ? 'Unblock this user to send a message.'
+      : selectedConversation?.interaction_status === 'blocked_you'
+        ? 'This user has blocked you.'
+        : selectedConversation?.interaction_status === 'not_friends'
+          ? 'You are no longer friends. Send them a friend request to message again.'
+          : null;
   // Messages may only be sent to keys this device has accepted.
-  const canSendToSelected = selectedKeyStatus === 'verified' || selectedKeyStatus === 'unverified';
+  const canSendToSelected =
+    selectedConversation?.interaction_status === 'allowed' &&
+    (selectedKeyStatus === 'verified' || selectedKeyStatus === 'unverified');
   const pendingFriend =
     !selectedConversation && friendIDFromURL ? contactsByID.get(friendIDFromURL) : undefined;
   const pendingFriendKeyStatus = keyStatusOf(pendingFriend);
@@ -1012,6 +1025,31 @@ export default function Chat() {
         void navigate('/login', { replace: true });
         return;
       }
+      if (sendError instanceof ApiError && sendError.status === 403) {
+        try {
+          const response = await apiRequest<ChatListResponse>('/api/chats', { method: 'GET' });
+          const refreshed = response.conversations.find(
+            (conversation) => conversation.id === sourceConversationID
+          );
+          const interactionStatus = refreshed?.interaction_status ?? 'not_friends';
+          setConversations((current) =>
+            current.map((conversation) =>
+              conversation.id === sourceConversationID
+                ? { ...conversation, interaction_status: interactionStatus }
+                : conversation
+            )
+          );
+        } catch (refreshError) {
+          if (selectedConversationIDRef.current === sourceConversationID) {
+            setError(
+              refreshError instanceof Error
+                ? refreshError.message
+                : 'Could not refresh conversation permissions.'
+            );
+          }
+          return;
+        }
+      }
       if (selectedConversationIDRef.current === sourceConversationID) {
         setError(sendError instanceof Error ? sendError.message : 'Could not send this message.');
       }
@@ -1352,10 +1390,12 @@ export default function Chat() {
                         <ShieldIcon />
                       </div>
                       <h3 className="text-lg font-medium">Your conversations stay yours.</h3>
-                      <p className="mt-2 max-w-sm text-sm leading-6 text-muted">
-                        Send a message to start a private conversation with{' '}
-                        {selectedConversation.peer_username}.
-                      </p>
+                      {!interactionNotice && (
+                        <p className="mt-2 max-w-sm text-sm leading-6 text-muted">
+                          Send a message to start a private conversation with{' '}
+                          {selectedConversation.peer_username}.
+                        </p>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -1481,7 +1521,11 @@ export default function Chat() {
                       aria-label={`Attach image (max ${MAX_IMAGE_LABEL})`}
                       onChange={(event) => void handleImageSelected(event)}
                     />
-                    <div className="mx-auto flex max-w-3xl items-center gap-2 rounded-xl border border-line bg-[#101820] p-2">
+                    <div
+                      className={`mx-auto flex max-w-3xl items-center gap-2 rounded-xl border border-line p-2 ${
+                        canSendToSelected ? 'bg-[#101820]' : 'bg-field opacity-70'
+                      }`}
+                    >
                       <button
                         className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-field hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
                         type="button"
@@ -1495,7 +1539,7 @@ export default function Chat() {
                       <textarea
                         className="min-h-9 flex-1 resize-none bg-transparent px-1 py-2 text-xs text-fg outline-none placeholder:text-muted"
                         aria-label="Message"
-                        placeholder="Write a message…"
+                        placeholder={interactionNotice ?? 'Write a message…'}
                         rows={1}
                         value={draft}
                         onChange={(event) => setDraft(event.currentTarget.value)}

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -63,12 +65,29 @@ func (h *friendsHandler) sendRequest(c *gin.Context) {
 		return
 	}
 
-	// if the user is blocked, you can not send a friend request
-	blockedCount, err := h.db.NewSelect().Model((*Block)(nil)).
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not send friend request")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockUserPair(ctx, tx, userId, recipient.ID); errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusNotFound, "user not found")
+		return
+	} else if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not lock user accounts")
+		return
+	}
+
+	blockedCount, err := tx.NewSelect().Model((*Block)(nil)).
 		Where("(blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)",
 			userId, recipient.ID, recipient.ID, userId).
 		Count(ctx)
-	if err != nil || blockedCount > 0 {
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not check user restrictions")
+		return
+	}
+	if blockedCount > 0 {
 		respondError(c, http.StatusForbidden, "cannot interact with this user")
 		return
 	}
@@ -76,7 +95,7 @@ func (h *friendsHandler) sendRequest(c *gin.Context) {
 	userA, userB := sortUUIDs(userId, recipient.ID)
 
 	var existing Friendship
-	err = h.db.NewSelect().Model(&existing).
+	err = tx.NewSelect().Model(&existing).
 		Where("user_a_id = ? AND user_b_id = ?", userA, userB).
 		Scan(ctx)
 
@@ -94,12 +113,19 @@ func (h *friendsHandler) sendRequest(c *gin.Context) {
 		existing.InitiatedBy = userId
 		existing.CreatedAt = time.Now().UTC()
 		existing.RespondedAt = nil
-		_, err = h.db.NewUpdate().Model(&existing).WherePK().Exec(ctx)
+		_, err = tx.NewUpdate().Model(&existing).WherePK().Exec(ctx)
 		if err != nil {
 			respondError(c, http.StatusInternalServerError, "could not update friend request")
 			return
 		}
+		if err := tx.Commit(); err != nil {
+			respondError(c, http.StatusInternalServerError, "could not update friend request")
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"message": "friend request sent successfully"})
+		return
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusInternalServerError, "could not check existing friend request")
 		return
 	}
 	friendship := &Friendship{
@@ -110,7 +136,11 @@ func (h *friendsHandler) sendRequest(c *gin.Context) {
 		CreatedAt:   time.Now().UTC(),
 	}
 
-	if _, err := h.db.NewInsert().Model(friendship).Exec(ctx); err != nil {
+	if _, err := tx.NewInsert().Model(friendship).Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not send friend request")
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		respondError(c, http.StatusInternalServerError, "could not send friend request")
 		return
 	}
@@ -176,16 +206,52 @@ func (h *friendsHandler) respondRequest(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	var friendship Friendship
-	err := h.db.NewSelect().Model(&friendship).Where("id = ? AND status = ?", requestId, "pending").
-		Scan(ctx)
+	var initial Friendship
+	if err := h.db.NewSelect().Model(&initial).
+		Where("id = ? AND status = ?", requestId, "pending").
+		Scan(ctx); err != nil {
+		respondError(c, http.StatusNotFound, "pending request not found")
+		return
+	}
+	if (initial.UserAID != userId && initial.UserBID != userId) || initial.InitiatedBy == userId {
+		respondError(c, http.StatusForbidden, "not authorized to respond to this request")
+		return
+	}
+	otherUserID := initial.UserAID
+	if otherUserID == userId {
+		otherUserID = initial.UserBID
+	}
 
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not update friend request")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockUserPair(ctx, tx, userId, otherUserID); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not lock user accounts")
+		return
+	}
+
+	var friendship Friendship
+	err = tx.NewSelect().Model(&friendship).
+		Where("id = ? AND status = ?", requestId, "pending").
+		For("UPDATE").
+		Scan(ctx)
 	if err != nil {
 		respondError(c, http.StatusNotFound, "pending request not found")
 		return
 	}
-	if (friendship.UserAID != userId && friendship.UserBID != userId) || friendship.InitiatedBy == userId {
-		respondError(c, http.StatusForbidden, "not authorized to respond to this request")
+	blockedCount, err := tx.NewSelect().Model((*Block)(nil)).
+		Where("(blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)",
+			userId, otherUserID, otherUserID, userId).
+		Count(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not check user restrictions")
+		return
+	}
+	if blockedCount > 0 {
+		respondError(c, http.StatusForbidden, "cannot interact with this user")
 		return
 	}
 	now := time.Now().UTC()
@@ -196,8 +262,12 @@ func (h *friendsHandler) respondRequest(c *gin.Context) {
 		friendship.Status = "declined"
 		friendship.RespondedAt = &now
 	}
-	_, err = h.db.NewUpdate().Model(&friendship).Column("status", "responded_at").Where("id  = ?", friendship.ID).Exec(ctx)
+	_, err = tx.NewUpdate().Model(&friendship).Column("status", "responded_at").Where("id  = ?", friendship.ID).Exec(ctx)
 	if err != nil {
+		respondError(c, http.StatusInternalServerError, "updating friend request status failed")
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		respondError(c, http.StatusInternalServerError, "updating friend request status failed")
 		return
 	}
@@ -212,7 +282,11 @@ func (h *friendsHandler) getFriends(c *gin.Context) {
 
 	var friendships []Friendship
 	err := h.db.NewSelect().Model(&friendships).Relation("UserA").Relation("UserB").
-		Where("(user_a_id=? OR user_b_id=?) AND status=?", userId, userId, "accepted").Scan(ctx)
+		Where("(user_a_id=? OR user_b_id=?) AND status=?", userId, userId, "accepted").
+		Where("NOT EXISTS (?)", h.db.NewSelect().Model((*Block)(nil)).
+			ColumnExpr("1").
+			Where("(blocker_id = ? AND blocked_id IN (user_a_id, user_b_id)) OR (blocked_id = ? AND blocker_id IN (user_a_id, user_b_id))", userId, userId)).
+		Scan(ctx)
 
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "could not fetch friends list")
@@ -243,4 +317,34 @@ func (h *friendsHandler) getFriends(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"friends": friends})
+}
+
+// DELETE /api/friends/:id
+func (h *friendsHandler) removeFriend(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	friendID, err := uuid.Parse(c.Param("id"))
+	if err != nil || friendID == uuid.Nil || friendID == userID {
+		respondError(c, http.StatusBadRequest, "invalid friend")
+		return
+	}
+
+	userA, userB := sortUUIDs(userID, friendID)
+	result, err := h.db.NewDelete().Model((*Friendship)(nil)).
+		Where("user_a_id = ? AND user_b_id = ? AND status = ?", userA, userB, "accepted").
+		Exec(c.Request.Context())
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove friend")
+		return
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not remove friend")
+		return
+	}
+	if rowsAffected == 0 {
+		respondError(c, http.StatusNotFound, "friend not found")
+		return
+	}
+
+	c.Status(http.StatusNoContent)
 }

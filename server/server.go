@@ -33,6 +33,10 @@ func main() {
 		log.Fatal("database schema initialization failed: ", err)
 	}
 
+	if err := ensureBlockUniqueIndex(ctx, db); err != nil {
+		log.Fatal("block index initialization failed: ", err)
+	}
+
 	if err := ensureUserSearchIndex(ctx, db); err != nil {
 		log.Fatal("user search index initialization failed: ", err)
 	}
@@ -64,12 +68,14 @@ func main() {
 	router.POST("/api/auth/login/totp", auth.loginTOTP)
 
 	friendsHandler := newFriendsHandler(db)
+	blocksHandler := newBlocksHandler(db)
 
 	protected := router.Group("/api")
 	protected.Use(requireSession(state))
 
 	usersHandler := newUsersHandler(db)
 	protected.GET("/users/search", usersHandler.search)
+	registerBlockRoutes(protected, blocksHandler)
 
 	protected.GET("/auth/me", auth.currentUser)
 	protected.POST("/auth/logout", auth.logout)
@@ -83,6 +89,7 @@ func main() {
 	protected.GET("/friends/requests", friendsHandler.listRequests)
 	protected.PUT("/friends/requests/:id", friendsHandler.respondRequest)
 	protected.GET("/friends", friendsHandler.getFriends)
+	protected.DELETE("/friends/:id", friendsHandler.removeFriend)
 
 	chatsHandler := newChatsHandler(db)
 	chatsHandler.hub = hub
@@ -107,6 +114,12 @@ func main() {
 
 }
 
+func registerBlockRoutes(router *gin.RouterGroup, handler *blocksHandler) {
+	router.POST("/users/:id/block", handler.block)
+	router.GET("/blocks", handler.list)
+	router.DELETE("/blocks/:id", handler.unblock)
+}
+
 func clientOrigin() string {
 	if origin := os.Getenv("CLIENT_ORIGIN"); origin != "" {
 		return origin
@@ -121,7 +134,7 @@ func corsMiddleware() gin.HandlerFunc {
 		c.Header("Access-Control-Allow-Origin", allowedOrigin)
 		c.Header("Vary", "Origin")
 		c.Header("Access-Control-Allow-Headers", "Content-Type")
-		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		c.Header("Access-Control-Allow-Credentials", "true")
 		if c.Request.Method == "OPTIONS" {
 			c.AbortWithStatus(204)
