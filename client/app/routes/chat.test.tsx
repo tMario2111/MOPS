@@ -1348,6 +1348,44 @@ describe('Chat', () => {
       expect(root.textContent).toContain('Choose a conversation');
     });
 
+    it('shows members with roles and key status in the group info panel', async () => {
+      const late = {
+        ...member,
+        id: 'friend-2',
+        username: 'zoe_late',
+        public_key: 'zoe-pk',
+        signing_public_key: 'zoe-spk',
+        joined_epoch: 2,
+      };
+      mocks.conversations = [groupItem('group-1', 'Book club')];
+      groupDetails['group-1'] = groupDetail('group-1', 'Book club', [member, self, late]);
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      click(button('Group info'));
+      const panel = root.ownerDocument.querySelector('[aria-label="Group members"]');
+      if (!panel) throw new Error('Missing member list');
+      const rows = [...panel.querySelectorAll('li')].map((item) => item.textContent);
+      expect(rows).toHaveLength(3);
+      expect(rows[0]).toContain(currentUser.username);
+      expect(rows[0]).toContain('(you)');
+      expect(rows[0]).toContain('Admin');
+      expect(rows[1]).toContain(friend.username);
+      expect(rows[1]).toContain('Not verified');
+      expect(rows[2]).toContain('zoe_late');
+      expect(root.ownerDocument.body.textContent).toContain('Weekly plans');
+
+      click(button(`Not verified. View the safety number for ${friend.username}`));
+      await settle();
+      expect(root.ownerDocument.body.textContent).toContain(
+        `Safety number with ${friend.username}`
+      );
+
+      click(button('Close group info'));
+      expect(root.ownerDocument.querySelector('[aria-label="Group members"]')).toBeNull();
+    });
+
     it('creates a group with chosen friends and opens it', async () => {
       vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-0000000000aa');
       const root = mountChat();

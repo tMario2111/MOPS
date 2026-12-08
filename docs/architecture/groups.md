@@ -75,6 +75,15 @@ A message must use the group's current epoch. The server answers `409` when the
 epoch is stale or the key must be rotated first; the client reloads the group
 and the user sends again. The stored message is pushed to every active member.
 
+### Members
+
+`GET /api/groups/:id` returns the active members in the order they joined, each
+with `id`, `username`, `role`, `joined_at`, `joined_epoch` and both public keys.
+Members who left are returned separately as `former_members`, only so that their
+earlier messages can still be verified. The group info panel in the chat page
+lists the members with admins first, marks the viewer and shows each member's
+key verification status; selecting it opens the safety number.
+
 ## History visibility
 
 `chat_members.joined_epoch` is the first epoch a member can read. History and

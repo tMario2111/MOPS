@@ -8,6 +8,7 @@ import {
   type VerificationContact,
 } from '../components/contact-verification';
 import { GroupCreateDialog, type GroupCandidate } from '../components/group-create-dialog';
+import { GroupInfoPanel } from '../components/group-info-panel';
 import {
   GroupConversationPanel,
   groupInitials,
@@ -437,6 +438,8 @@ export default function Chat() {
   const [conversations, setConversations] = useState<ChatConversation[]>([]);
   const [groups, setGroups] = useState<GroupConversation[]>([]);
   const [isCreatingGroup, setIsCreatingGroup] = useState(false);
+  // The group whose info panel is open.
+  const [groupInfoID, setGroupInfoID] = useState<string | null>(null);
   // Changes whenever group history may have moved on without a live message.
   const [groupReloadToken, setGroupReloadToken] = useState(0);
   const [selectedConversationID, setSelectedConversationID] = useState<string | null>(null);
@@ -1694,6 +1697,16 @@ export default function Chat() {
                     withLatestMessage(current, selectedGroup.id, message, text)
                   )
                 }
+                headerActions={
+                  <button
+                    type="button"
+                    onClick={() => setGroupInfoID(selectedGroup.id)}
+                    className="rounded-lg border border-line px-2.5 py-1.5 text-[11px] text-muted transition hover:bg-field hover:text-fg"
+                    aria-label="Group info"
+                  >
+                    Info
+                  </button>
+                }
                 onStale={() => void reloadLists()}
                 onUnauthorized={leaveToLogin}
               />
@@ -1721,6 +1734,15 @@ export default function Chat() {
           </div>
         </section>
       </div>
+      {selectedGroup && user && groupInfoID === selectedGroup.id && (
+        <GroupInfoPanel
+          group={selectedGroup}
+          viewerID={user.id}
+          keyStatusOf={(memberID) => keyStatusOf(contactsByID.get(memberID))}
+          onVerify={setVerifyingContactID}
+          onClose={() => setGroupInfoID(null)}
+        />
+      )}
       {isCreatingGroup && (
         <GroupCreateDialog
           candidates={groupCandidates}
