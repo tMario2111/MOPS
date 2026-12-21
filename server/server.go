@@ -142,17 +142,18 @@ func main() {
 // runHTTP serves the router and shuts it down gracefully on SIGINT/SIGTERM so
 // that buffered telemetry can be flushed before the process exits.
 func runHTTP(handler http.Handler, addr string) error {
-	server := &http.Server{Addr: addr, Handler: handler}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveHTTP(ctx, &http.Server{Addr: addr, Handler: handler})
+}
 
+func serveHTTP(ctx context.Context, server *http.Server) error {
 	serverErr := make(chan error, 1)
 	go func() {
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
 	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	select {
 	case err := <-serverErr:
