@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -159,7 +158,7 @@ func (h *authHandler) registerStart(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not store registration state")
 		return
 	}
-	log.Printf("mock email verification code for %s (%s): %s", request.Email, id, verificationCode)
+	fmt.Printf("Email verification code for %s (%s): %s (dev environment only)", request.Email, id, verificationCode)
 	c.JSON(http.StatusOK, registrationStartResponse{
 		RegistrationID: id.String(),
 		OpaqueResponse: encodeMessage(response.Serialize()),

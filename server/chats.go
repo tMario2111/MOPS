@@ -484,6 +484,7 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not send message")
 		return
 	}
+	emitMessageSentEvent(c.Request.Context(), "direct", message)
 	response := messageResponse(*message)
 	// The sender is included so that their other tabs and devices stay in sync.
 	h.hub.publish(realtimeMessageEvent{Type: "message", ChatID: chatID.String(), Message: response}, peerID, userID)

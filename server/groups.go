@@ -807,6 +807,7 @@ func (h *groupsHandler) sendMessage(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not send message")
 		return
 	}
+	emitMessageSentEvent(c.Request.Context(), "group", message)
 	response := messageResponse(*message)
 	h.hub.publish(realtimeMessageEvent{Type: "message", ChatID: chatID.String(), Message: response}, recipients...)
 	c.JSON(http.StatusCreated, response)

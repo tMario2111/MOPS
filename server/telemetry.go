@@ -22,7 +22,14 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-const defaultServiceName = "chatapp-server"
+const (
+	defaultServiceName = "chatapp-server"
+	defaultEntrypoint  = "dev-local"
+)
+
+// eventLogger is the OTel logger used by emitEvent. It is nil when no OTel log
+// pipeline is configured.
+var eventLogger otellog.Logger
 
 // telemetry owns the OpenTelemetry log and trace pipelines. A nil *telemetry is
 // valid: every method handles a nil receiver so the server can run without an
@@ -48,7 +55,10 @@ func setupTelemetry(ctx context.Context) (*telemetry, error) {
 	// name when the environment still contains the template placeholder.
 	res, err := resource.Merge(
 		resource.Default(),
-		resource.NewSchemaless(attribute.String("service.name", serviceName())),
+		resource.NewSchemaless(
+			attribute.String("service.name", serviceName()),
+			attribute.String("entrypoint", entrypoint()),
+		),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("build telemetry resource: %w", err)
@@ -66,6 +76,7 @@ func setupTelemetry(ctx context.Context) (*telemetry, error) {
 			sdklog.WithResource(res),
 		)
 		t.logger = t.loggerProvider.Logger("chatapp/server")
+		eventLogger = t.logger
 		t.logWriter = &otelLogWriter{logger: t.logger}
 	}
 
@@ -207,6 +218,53 @@ func serviceName() string {
 		return defaultServiceName
 	}
 	return name
+}
+
+// entrypoint identifies the deployment that produced the telemetry. Set
+// ENTRYPOINT to staging or prod; anything else (or unset) is dev-local.
+func entrypoint() string {
+	switch value := strings.TrimSpace(os.Getenv("ENTRYPOINT")); value {
+	case "dev-local", "staging", "prod":
+		return value
+	default:
+		return defaultEntrypoint
+	}
+}
+
+// emitEvent records a structured event on the application's OTel logger. It is
+// a no-op when no OTel log pipeline is configured.
+func emitEvent(ctx context.Context, name, body string, attrs ...attribute.KeyValue) {
+	if eventLogger == nil {
+		return
+	}
+
+	var record otellog.Record
+	record.SetTimestamp(time.Now())
+	record.SetSeverity(otellog.SeverityInfo)
+	record.SetSeverityText("INFO")
+	record.SetEventName(name)
+	record.SetBody(attribute.StringValue(body))
+	record.AddAttributes(attrs...)
+	eventLogger.Emit(ctx, record)
+}
+
+// emitMessageSentEvent records non-sensitive metadata about a message that has
+// been committed. length_bytes is the decoded ciphertext size, not the
+// plaintext length (the server never sees plaintext).
+func emitMessageSentEvent(ctx context.Context, chatType string, message *Message) {
+	lengthBytes := 0
+	if decoded, err := decodeMessage(message.Ciphertext, maxMessageCiphertext); err == nil {
+		lengthBytes = len(decoded)
+	}
+
+	emitEvent(ctx, "chat.message.sent", "message sent",
+		attribute.String("chat.type", chatType),
+		attribute.String("chat.id", message.ChatID.String()),
+		attribute.String("sender.id", message.SenderID.String()),
+		attribute.String("message.id", message.ID.String()),
+		attribute.String("message.type", message.Type),
+		attribute.Int("message.length_bytes", lengthBytes),
+	)
 }
 
 func logsConfigured() bool {
