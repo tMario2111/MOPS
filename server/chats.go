@@ -29,8 +29,8 @@ const (
 var blobIDPattern = regexp.MustCompile(`^[a-fA-F0-9-]{36}$`)
 
 type chatsHandler struct {
-	db  *bun.DB
-	hub *realtimeHub
+	db            *bun.DB
+	hub           *realtimeHub
 	attachmentDir string
 }
 
@@ -88,10 +88,10 @@ type chatMessageResponse struct {
 }
 
 func newChatsHandler(db *bun.DB) *chatsHandler {
-    return &chatsHandler{
-        db:            db,
-        attachmentDir: filepath.Join(os.TempDir(), "chat-attachments"),
-    }
+	return &chatsHandler{
+		db:            db,
+		attachmentDir: filepath.Join(os.TempDir(), "chat-attachments"),
+	}
 }
 
 // GET /api/chats
@@ -749,7 +749,7 @@ func (h *chatsHandler) encryptedBlobPath(chatID uuid.UUID, blobID string) (strin
 func (h *chatsHandler) uploadEncryptedImage(c *gin.Context) {
 	userID := c.MustGet("user_id").(uuid.UUID)
 	chatID, ok := parseChatID(c)
-	if !ok{
+	if !ok {
 		return
 	}
 	ctx := c.Request.Context()
@@ -779,7 +779,7 @@ func (h *chatsHandler) uploadEncryptedImage(c *gin.Context) {
 		return
 	}
 	if c.Request.ContentLength > maxEncryptedImageBlobSize {
-		respondError(c,http.StatusRequestEntityTooLarge,"encrypted image excceds maximum allowed size")
+		respondError(c, http.StatusRequestEntityTooLarge, "encrypted image excceds maximum allowed size")
 		return
 	}
 	limitedReader := io.LimitReader(c.Request.Body, maxEncryptedImageBlobSize+1)

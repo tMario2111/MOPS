@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -14,6 +19,13 @@ func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Fatal("could not load .env file: ", err)
 	}
+
+	tel, err := setupTelemetry(context.Background())
+	if err != nil {
+		log.Printf("observability setup failed, continuing with stdout logging: %v", err)
+	}
+	defer tel.shutdown(context.Background())
+	tel.installLogOutput()
 
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -66,6 +78,7 @@ func main() {
 	auth.hub = hub
 
 	router := gin.New()
+	router.Use(tel.middleware()...)
 	router.Use(gin.Logger(), gin.Recovery())
 	router.Use(corsMiddleware())
 	router.POST("/api/auth/register/start", auth.registerStart)
@@ -109,7 +122,7 @@ func main() {
 	protected.GET("/chats/:id/messages", chatsHandler.listMessages)
 	protected.POST("/chats/:id/messages", chatsHandler.sendMessage)
 	protected.POST("/chats/:id/attachments", chatsHandler.uploadEncryptedImage)
-	protected.GET("/chats/:id/attachments/:blobId",chatsHandler.downloadEncryptedAttachment)
+	protected.GET("/chats/:id/attachments/:blobId", chatsHandler.downloadEncryptedAttachment)
 
 	groupsHandler := newGroupsHandler(db, hub)
 	registerGroupRoutes(protected, groupsHandler)
@@ -120,10 +133,39 @@ func main() {
 	}
 
 	log.Printf("HTTP server listening on %s", addr)
-	if err := router.Run(addr); err != nil {
+	if err := runHTTP(router, addr); err != nil {
 		log.Fatal("HTTP server failed: ", err)
 	}
 
+}
+
+// runHTTP serves the router and shuts it down gracefully on SIGINT/SIGTERM so
+// that buffered telemetry can be flushed before the process exits.
+func runHTTP(handler http.Handler, addr string) error {
+	server := &http.Server{Addr: addr, Handler: handler}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	select {
+	case err := <-serverErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	return nil
 }
 
 func registerBlockRoutes(router *gin.RouterGroup, handler *blocksHandler) {
