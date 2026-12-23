@@ -58,7 +58,9 @@ type groupInfoResponse struct {
 	Nonce      string `json:"nonce"`
 	Signature  string `json:"signature"`
 	Epoch      int    `json:"epoch"`
-	UpdatedBy  string `json:"updated_by"`
+	// UpdatedBy is null when the account that signed the info no longer has
+	// the key it signed with: it was deleted or reset its password.
+	UpdatedBy *string `json:"updated_by"`
 }
 
 type groupListRow struct {
@@ -323,10 +325,11 @@ func (h *groupsHandler) updateInfo(c *gin.Context) {
 		return
 	}
 	h.publishGroupChanged(chatID, recipients...)
+	signer := userID.String()
 	c.JSON(http.StatusOK, gin.H{
 		"info": groupInfoResponse{
 			Ciphertext: input.Info.Ciphertext, Nonce: input.Info.Nonce, Signature: input.Info.Signature,
-			Epoch: epoch, UpdatedBy: userID.String(),
+			Epoch: epoch, UpdatedBy: &signer,
 		},
 	})
 }
@@ -1035,14 +1038,18 @@ func validateGroupInfo(input groupInfoInput) error {
 func groupInfoFromColumns(
 	ciphertext, nonce, signature *string, epoch *int, updatedBy *uuid.UUID,
 ) *groupInfoResponse {
-	if ciphertext == nil || nonce == nil || signature == nil || epoch == nil || updatedBy == nil {
+	if ciphertext == nil || nonce == nil || signature == nil || epoch == nil {
 		return nil
 	}
-	return &groupInfoResponse{
+	info := &groupInfoResponse{
 		Ciphertext: *ciphertext,
 		Nonce:      *nonce,
 		Signature:  *signature,
 		Epoch:      *epoch,
-		UpdatedBy:  updatedBy.String(),
 	}
+	if updatedBy != nil {
+		signer := updatedBy.String()
+		info.UpdatedBy = &signer
+	}
+	return info
 }

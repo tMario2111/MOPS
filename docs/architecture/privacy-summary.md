@@ -22,8 +22,8 @@ under the message box.
 - Others can find an account by its exact email address only if its owner
   turned that on (`FR-CON-01`); search results never include emails.
 - There is no forward secrecy: exposing a conversation key exposes every
-  message encrypted with it (a group's key changes only when its members
-  change), and exposing the password together with the encrypted private
+  message encrypted with it (a key changes only when a group's members change
+  or a member resets their password), and exposing the password together with the encrypted private
   keys exposes every conversation.
 - Users trust the server to hand out the right public keys unless they confirm
   them with their contacts.

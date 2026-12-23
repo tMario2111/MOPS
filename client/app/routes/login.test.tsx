@@ -10,7 +10,7 @@ import Login, { meta } from './login';
 const mocks = vi.hoisted(() => ({
   apiRequest: vi.fn(),
   navigate: vi.fn(),
-  locationState: { value: null as { registeredUsername?: string } | null },
+  locationState: { value: null as { registeredUsername?: string; notice?: string } | null },
   startOpaqueLogin: vi.fn(),
   finishOpaqueLogin: vi.fn(),
   clearOpaqueSecrets: vi.fn(),
@@ -237,6 +237,22 @@ describe('Login TOTP flow', () => {
       (item) => item.textContent?.trim() === 'Privacy policy'
     );
     expect(link?.getAttribute('href')).toBe('/privacy');
+  });
+
+  it('links to the password reset and shows its confirmation', () => {
+    mocks.locationState.value = {
+      notice: 'Your password was reset. Sign in with your new password.',
+    };
+    const { container: root } = render(<Login />);
+    container = root;
+
+    const link = [...root.querySelectorAll('a')].find(
+      (item) => item.textContent?.trim() === 'Forgot password?'
+    );
+    expect(link?.getAttribute('href')).toBe('/forgot-password');
+    expect(root.querySelector('[role="status"]')?.textContent).toBe(
+      'Your password was reset. Sign in with your new password.'
+    );
   });
 
   it('exposes page metadata', () => {

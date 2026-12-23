@@ -22,7 +22,11 @@ export interface EncryptedGroupInfo {
   nonce: string;
   signature: string;
   epoch: number;
-  updated_by: string;
+  /**
+   * The member who signed the info, or null when that member's signing key is
+   * gone because they deleted their account or reset their password.
+   */
+  updated_by: string | null;
 }
 
 export interface GroupKeyRecipient {
@@ -149,25 +153,34 @@ export async function encryptGroupInfo(
 /**
  * Verifies and decrypts group info. `chatKey` must be the key of `info.epoch`
  * and `signingPublicKey` the key of the member named in `info.updated_by`.
+ *
+ * Info without a signer is only checked by its authenticated encryption: it
+ * was written by someone who had the chat key, which the server does not have,
+ * but nobody can say which member. The next key rotation signs it again.
  */
 export async function decryptGroupInfo(
   info: EncryptedGroupInfo,
   chatId: string,
   chatKey: Uint8Array,
-  signingPublicKey: string
+  signingPublicKey: string | null
 ): Promise<GroupInfo> {
   await sodium.ready;
-  const signature = decode(info.signature, 'Group info signature');
-  const publicKey = decode(signingPublicKey, 'Signing public key');
-  if (
-    signature.length !== SIGNATURE_BYTES ||
-    publicKey.length !== sodium.crypto_sign_PUBLICKEYBYTES
-  ) {
-    throw new MessageCryptoError('Group info signature is invalid.');
-  }
-  const signed = signatureData(chatId, info.epoch, info.updated_by, info.nonce, info.ciphertext);
-  if (!sodium.crypto_sign_verify_detached(signature, signed, publicKey)) {
-    throw new MessageCryptoError('Group info signature verification failed.');
+  if (info.updated_by !== null) {
+    if (signingPublicKey === null) {
+      throw new MessageCryptoError('Group info signer is unknown.');
+    }
+    const signature = decode(info.signature, 'Group info signature');
+    const publicKey = decode(signingPublicKey, 'Signing public key');
+    if (
+      signature.length !== SIGNATURE_BYTES ||
+      publicKey.length !== sodium.crypto_sign_PUBLICKEYBYTES
+    ) {
+      throw new MessageCryptoError('Group info signature is invalid.');
+    }
+    const signed = signatureData(chatId, info.epoch, info.updated_by, info.nonce, info.ciphertext);
+    if (!sodium.crypto_sign_verify_detached(signature, signed, publicKey)) {
+      throw new MessageCryptoError('Group info signature verification failed.');
+    }
   }
   const nonce = decode(info.nonce, 'Group info nonce');
   if (nonce.length !== NONCE_BYTES) {

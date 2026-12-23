@@ -157,6 +157,11 @@ export async function loadContactKeys(
   }
 }
 
+/** Removes this device's contact verifications for an account, after it is deleted. */
+export function forgetContactKeys(userID: string): void {
+  window.localStorage.removeItem(storageName(userID));
+}
+
 export async function saveContactKeys(
   userID: string,
   accountPrivateKey: Uint8Array,

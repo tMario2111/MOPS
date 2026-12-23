@@ -165,6 +165,11 @@ If the last admin leaves, the longest-standing remaining member (earliest
 `joined_at`) becomes admin. When the last member leaves, the group simply has no
 members.
 
+A member who deletes their account leaves every group the same way, except that
+their membership rows and the messages they sent are deleted, and a group left
+without members is deleted. Info they signed loses its signer until the
+rotation; see [group info](../crypto/key_management.md#group-info).
+
 ## History visibility
 
 `chat_members.joined_epoch` is the first epoch a member can read. History and

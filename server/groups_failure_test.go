@@ -462,6 +462,10 @@ func TestGroupInfoFromColumnsNeedsEveryColumn(t *testing.T) {
 	if info := groupInfoFromColumns(&text, nil, &text, &epoch, &updatedBy); info != nil {
 		t.Fatalf("partial info returned: %+v", info)
 	}
+	// Info whose signer is gone is still returned, without a signer.
+	if info := groupInfoFromColumns(&text, &text, &text, &epoch, nil); info == nil || info.UpdatedBy != nil {
+		t.Fatalf("info without a signer = %+v", info)
+	}
 }
 
 func mustJSON(t *testing.T, value any) string {

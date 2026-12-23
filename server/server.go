@@ -74,6 +74,10 @@ func main() {
 	router.POST("/api/auth/login/start", auth.loginStart)
 	router.POST("/api/auth/login/finish", auth.loginFinish)
 	router.POST("/api/auth/login/totp", auth.loginTOTP)
+	router.POST("/api/auth/password/reset/start", auth.passwordResetStart)
+	router.POST("/api/auth/password/reset/verify", auth.passwordResetVerify)
+	router.POST("/api/auth/password/reset/register", auth.passwordResetRegister)
+	router.POST("/api/auth/password/reset/finish", auth.passwordResetFinish)
 
 	friendsHandler := newFriendsHandler(db)
 	blocksHandler := newBlocksHandler(db)
@@ -93,6 +97,10 @@ func main() {
 	protected.POST("/auth/totp/enable", auth.totpEnable)
 	protected.POST("/auth/totp/disable", auth.totpDisable)
 	protected.GET("/auth/keys", auth.accountKeys)
+	protected.POST("/auth/password/change/start", auth.passwordChangeStart)
+	protected.POST("/auth/password/change/finish", auth.passwordChangeFinish)
+	protected.POST("/auth/account/delete/start", auth.accountDeletionStart)
+	protected.POST("/auth/account/delete/finish", auth.accountDeletionFinish)
 
 	protected.POST("/friends/request", friendsHandler.sendRequest)
 	protected.GET("/friends/requests", friendsHandler.listRequests)
@@ -102,14 +110,16 @@ func main() {
 
 	chatsHandler := newChatsHandler(db)
 	chatsHandler.hub = hub
+	auth.attachmentDir = chatsHandler.attachmentDir
 	protected.GET("/ws", serveRealtime(hub, state, clientOrigin()))
 	protected.GET("/chats", chatsHandler.list)
 	protected.POST("/chats/direct", chatsHandler.openDirect)
 	protected.GET("/chats/:id/key", chatsHandler.getEpochKey)
 	protected.GET("/chats/:id/messages", chatsHandler.listMessages)
 	protected.POST("/chats/:id/messages", chatsHandler.sendMessage)
+	protected.POST("/chats/:id/rotate", chatsHandler.rotate)
 	protected.POST("/chats/:id/attachments", chatsHandler.uploadEncryptedImage)
-	protected.GET("/chats/:id/attachments/:blobId",chatsHandler.downloadEncryptedAttachment)
+	protected.GET("/chats/:id/attachments/:blobId", chatsHandler.downloadEncryptedAttachment)
 
 	groupsHandler := newGroupsHandler(db, hub)
 	registerGroupRoutes(protected, groupsHandler)

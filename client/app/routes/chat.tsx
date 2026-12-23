@@ -34,6 +34,7 @@ import {
   decryptGroupMessage,
   getGroupKey,
   loadGroup,
+  UNREADABLE_GROUP_NAME,
   UNREADABLE_MESSAGE,
   type GroupConversation,
   type GroupListItem,
@@ -97,6 +98,8 @@ interface ChatConversation {
   peer_public_key: string;
   peer_signing_public_key: string;
   current_epoch: number;
+  // Set after a member reset their password: a new key must be created first.
+  rotation_required?: boolean;
   interaction_status: ChatInteractionStatus;
   latest_message: ChatMessage | null;
   activity_at?: string;
@@ -682,9 +685,16 @@ export default function Chat() {
           ? 'You are no longer friends. Send them a friend request to message again.'
           : null;
   // Messages may only be sent to keys this device has accepted.
-  const canSendToSelected =
+  const selectedKeysAccepted =
     selectedConversation?.interaction_status === 'allowed' &&
     (selectedKeyStatus === 'verified' || selectedKeyStatus === 'unverified');
+  const canSendToSelected = selectedKeysAccepted && !selectedConversation?.rotation_required;
+  // After a password reset, either member's browser creates the next key, but
+  // only to keys this device has accepted.
+  const pendingDirectRotation =
+    selectedConversation?.rotation_required && selectedKeysAccepted && user && accountKeys
+      ? `${selectedConversation.id}:${selectedConversation.current_epoch}`
+      : null;
   const pendingFriend =
     !selectedConversation && friendIDFromURL ? contactsByID.get(friendIDFromURL) : undefined;
   const pendingFriendKeyStatus = keyStatusOf(pendingFriend);
@@ -717,9 +727,15 @@ export default function Chat() {
     };
   });
 
-  // After a member leaves, a remaining member's browser creates the next key.
+  // After a member leaves or resets their password, a member's browser creates
+  // the next key. The info is re-encrypted with it, so a browser that cannot
+  // read the info (for example after its own reset) leaves this to others.
   const pendingRotation =
-    selectedGroup?.rotation_required && selectedGroupChanged.length === 0 && user && accountKeys
+    selectedGroup?.rotation_required &&
+    selectedGroupChanged.length === 0 &&
+    (selectedGroup.info === null || selectedGroup.name !== UNREADABLE_GROUP_NAME) &&
+    user &&
+    accountKeys
       ? `${selectedGroup.id}:${selectedGroup.current_epoch}`
       : null;
   const subscribeToGroup = useCallback((chatID: string, listener: GroupMessageListener) => {
@@ -1191,15 +1207,28 @@ export default function Chat() {
       }
     }
 
-    async function groupChanged() {
+    async function groupChanged(chatID: string) {
       const privateKeys = getActivePrivateKeys();
       if (!privateKeys) {
         return;
       }
-      await refreshConversations(privateKeys.x25519PrivateKey);
-      if (active) {
-        setGroupReloadToken((token) => token + 1);
+      const loaded = await refreshConversations(privateKeys.x25519PrivateKey);
+      if (!active) {
+        return;
       }
+      // A direct conversation is deleted when the other member deletes their
+      // account; refreshing alone keeps conversations the server no longer lists.
+      if (
+        !loaded.direct.some((item) => item.id === chatID) &&
+        conversationsRef.current.some((item) => item.id === chatID)
+      ) {
+        setConversations((current) => current.filter((item) => item.id !== chatID));
+        if (selectedConversationIDRef.current === chatID) {
+          selectedConversationIDRef.current = null;
+          setSelectedConversationID(null);
+        }
+      }
+      setGroupReloadToken((token) => token + 1);
     }
 
     const disconnect = connectRealtime({
@@ -1209,7 +1238,7 @@ export default function Chat() {
       },
       onDisconnected: () => setIsReconnecting(true),
       onMessage: (event) => void receive(event).catch(handleError),
-      onGroupChanged: () => void groupChanged().catch(handleError),
+      onGroupChanged: (event) => void groupChanged(event.chat_id).catch(handleError),
       onSessionEnded: leaveToLogin,
     });
     return () => {
@@ -1582,6 +1611,67 @@ export default function Chat() {
       }
     });
   }, [pendingRotation]);
+
+  /** Creates a new key for a direct conversation after a member reset their password. */
+  async function rotateDirectConversation(conversation: ChatConversation) {
+    const peer = contactsByID.get(conversation.peer_id);
+    if (!user || !accountKeys || !peer) {
+      return;
+    }
+    const epoch = conversation.current_epoch + 1;
+    const chatKey = await createChatKey();
+    let keepKey = false;
+    try {
+      const [ownKey, peerKey] = await Promise.all([
+        wrapChatKey(chatKey, accountKeys.public_key),
+        wrapChatKey(chatKey, peer.keys.public_key),
+      ]);
+      await apiRequest(`/api/chats/${encodeURIComponent(conversation.id)}/rotate`, {
+        body: {
+          expected_epoch: conversation.current_epoch,
+          wrapped_keys: [
+            { user_id: user.id, wrapped_key: ownKey },
+            { user_id: conversation.peer_id, wrapped_key: peerKey },
+          ],
+        },
+      });
+      keyCache.current.set(`${conversation.id}:${epoch}`, chatKey);
+      keepKey = true;
+    } catch (rotationError) {
+      if (rotationError instanceof ApiError && rotationError.status === 401) {
+        leaveToLogin();
+        return;
+      }
+      // 409: the other member rotated first; the reload picks that up.
+      if (!(rotationError instanceof ApiError && rotationError.status === 409)) {
+        throw rotationError;
+      }
+    } finally {
+      if (!keepKey) {
+        clearChatKey(chatKey);
+      }
+    }
+    await reloadLists();
+  }
+
+  const rotateSelectedDirect = useRef<() => Promise<void>>(() => Promise.resolve());
+  useEffect(() => {
+    rotateSelectedDirect.current = () =>
+      selectedConversation ? rotateDirectConversation(selectedConversation) : Promise.resolve();
+  });
+  useEffect(() => {
+    if (!pendingDirectRotation || attemptedRotations.current.has(pendingDirectRotation)) {
+      return;
+    }
+    attemptedRotations.current.add(pendingDirectRotation);
+    rotateSelectedDirect.current().catch((rotationError: unknown) => {
+      setError(
+        rotationError instanceof Error
+          ? rotationError.message
+          : 'Could not update the conversation key.'
+      );
+    });
+  }, [pendingDirectRotation]);
 
   function applySentMessage(conversationID: string, saved: ChatMessage, rendered: RenderedMessage) {
     if (selectedConversationIDRef.current === conversationID) {
@@ -2097,6 +2187,14 @@ export default function Chat() {
                       />
                     </div>
                   )}
+                  {selectedConversation.rotation_required && selectedKeysAccepted && (
+                    <p
+                      className="mx-auto mb-3 max-w-3xl text-center text-[11px] text-muted"
+                      role="status"
+                    >
+                      A password was reset in this conversation. Updating the conversation key…
+                    </p>
+                  )}
                   <form onSubmit={(event) => void sendMessage(event)}>
                     <input
                       ref={fileInputRef}
@@ -2187,7 +2285,7 @@ export default function Chat() {
                       className="mx-auto max-w-3xl text-center text-[11px] text-muted"
                       role="status"
                     >
-                      Someone left the group. Updating the group key…
+                      A member left or reset their password. Updating the group key…
                     </p>
                   ) : null
                 }
