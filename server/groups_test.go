@@ -512,7 +512,7 @@ func TestGetGroupListsMembersAndFormerMembers(t *testing.T) {
 		t.Fatalf("decode response: %v", err)
 	}
 	if response.CurrentEpoch != 2 || response.Role != groupRoleAdmin || response.Info == nil ||
-		response.Info.UpdatedBy != userID.String() {
+		response.Info.UpdatedBy == nil || *response.Info.UpdatedBy != userID.String() {
 		t.Fatalf("unexpected group state: %+v", response)
 	}
 	if len(response.Members) != 2 || response.Members[1].Username != "bob" ||

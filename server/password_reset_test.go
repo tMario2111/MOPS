@@ -195,7 +195,9 @@ func TestPasswordResetFinish(t *testing.T) {
 			sqlmock.NewRows([]string{"chat_id", "user_id"}).AddRow(chatID, f.userID).AddRow(chatID, peerID))
 		f.mock.ExpectExec(`DELETE FROM "chat_epoch_keys".*user_id = '` + f.userID.String() + `'`).
 			WillReturnResult(sqlmock.NewResult(0, 3))
-		f.mock.ExpectExec(`UPDATE "chats".*rotation_required = TRUE.*chat_members WHERE user_id = '` + f.userID.String() + `'`).
+		f.mock.ExpectExec(`UPDATE "chats".*rotation_required = TRUE, info_updated_by = CASE WHEN info_updated_by = '` +
+			f.userID.String() + `' THEN NULL.*chat_members WHERE user_id = '` + f.userID.String() +
+			`'.*OR \(info_updated_by = '` + f.userID.String() + `'\)`).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		f.mock.ExpectCommit()
 

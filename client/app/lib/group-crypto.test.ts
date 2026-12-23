@@ -82,6 +82,26 @@ describe('group crypto', () => {
     ).rejects.toThrow('decryption failed');
   });
 
+  it('decrypts info whose signer is gone, but only with the chat key', async () => {
+    const { chatKey, info } = await setup();
+    const unsigned = { ...info, updated_by: null };
+
+    await expect(decryptGroupInfo(unsigned, CHAT_ID, chatKey, null)).resolves.toEqual({
+      name: 'Book club',
+      description: 'Monthly reads',
+    });
+    await expect(
+      decryptGroupInfo({ ...unsigned, ciphertext: flip(info.ciphertext) }, CHAT_ID, chatKey, null)
+    ).rejects.toThrow('decryption failed');
+    await expect(
+      decryptGroupInfo(unsigned, CHAT_ID, sodium.randombytes_buf(32), null)
+    ).rejects.toThrow('decryption failed');
+    // Info that names a signer is never accepted without their key.
+    await expect(decryptGroupInfo(info, CHAT_ID, chatKey, null)).rejects.toThrow(
+      'signer is unknown'
+    );
+  });
+
   it('validates names and descriptions', () => {
     expect(() => normalizeGroupInfo({ name: '   ', description: '' })).toThrow(
       'Enter a group name'

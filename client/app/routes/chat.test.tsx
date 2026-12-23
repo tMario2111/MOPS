@@ -1377,7 +1377,7 @@ describe('Chat', () => {
           nonce: 'n',
           signature: 's',
           epoch: 1,
-          updated_by: currentUser.id,
+          updated_by: currentUser.id as string | null,
         },
         latest_message: latest,
         activity_at: activity,
@@ -1465,6 +1465,25 @@ describe('Chat', () => {
       expect(thread?.textContent).toContain('Thanks');
       expect(root.querySelector('h2')?.textContent).toBe('Book club');
       expect(root.textContent).toContain('2 members · Weekly plans');
+    });
+
+    it('reads group info whose signer reset their password', async () => {
+      const item = groupItem('group-1', 'Book club');
+      const unsigned = { ...item.info, updated_by: null };
+      mocks.conversations = [{ ...item, info: unsigned }];
+      groupDetails['group-1'] = { ...groupDetail('group-1', 'Book club'), info: unsigned };
+
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      expect(root.querySelector('h2')?.textContent).toBe('Book club');
+      expect(mocks.decryptGroupInfo).toHaveBeenCalledWith(
+        expect.objectContaining({ updated_by: null }),
+        'group-1',
+        expect.anything(),
+        null
+      );
     });
 
     it('shows a group whose info cannot be verified', async () => {

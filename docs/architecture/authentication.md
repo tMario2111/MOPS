@@ -333,6 +333,8 @@ before the reset. This is the "regenerating the identity" option of
 5. In one transaction the server replaces the record and key material
    (compare-and-swap on the old record), deletes the user's wrapped chat keys,
    and sets `rotation_required` on every active conversation the user is in.
+   Group info the user signed can no longer be verified with their new key, so
+   its `info_updated_by` is cleared and those groups are rotated too.
    It then revokes all of the user's sessions, closes their WebSocket
    connections, and sends `group_changed` to the other members of those
    conversations.

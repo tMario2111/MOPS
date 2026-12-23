@@ -275,11 +275,16 @@ func (h *authHandler) passwordResetFinish(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "could not remove the old conversation keys")
 		return
 	}
+	// Group info this account signed can no longer be verified with its new
+	// signing key, so it loses its signer and the next key rotation signs it
+	// again.
 	if _, err := tx.NewUpdate().Model((*Chat)(nil)).
 		Set("rotation_required = TRUE").
+		Set("info_updated_by = CASE WHEN info_updated_by = ? THEN NULL ELSE info_updated_by END", user.ID).
 		Where(`id IN (
 			SELECT chat_id FROM chat_members WHERE user_id = ? AND left_at IS NULL
 		)`, user.ID).
+		WhereOr("info_updated_by = ?", user.ID).
 		Exec(ctx); err != nil {
 		respondError(c, http.StatusInternalServerError, "could not mark the conversations for a new key")
 		return

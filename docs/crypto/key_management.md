@@ -81,6 +81,16 @@ wrote it signs the compact JSON array
 their Ed25519 key. Members verify the signature against `updated_by`'s key
 before decrypting, so the server can neither read nor forge the name.
 
+A signature can only be checked while the signer's Ed25519 key exists. When the
+signer resets their password, the server clears
+`info_updated_by` and sets `rotation_required`, and returns the info with
+`updated_by: null`. Members then decrypt it without a signature check. The
+authenticated encryption still proves that it was written by someone holding
+the chat key, which the server does not have, but not which member. The next
+key rotation encrypts the info again and signs it with the rotating member's
+key. The client accepts unsigned info only when `updated_by` is null; info that
+names a signer whose key is unknown is shown as unverified.
+
 Names are 1–64 characters and descriptions at most 500, checked by the client;
 the server only limits the ciphertext to 8 KB.
 

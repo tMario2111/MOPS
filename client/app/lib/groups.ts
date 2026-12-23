@@ -154,9 +154,12 @@ export async function loadGroup(
     preview: 'No messages yet',
   };
   if (detail.info) {
-    const signer = memberSigningKey(group, detail.info.updated_by, viewer);
+    const signedBy = detail.info.updated_by;
+    // Info whose signer reset their password has no
+    // signer until the next key rotation signs it again.
+    const signer = signedBy === null ? null : memberSigningKey(group, signedBy, viewer);
     try {
-      if (!signer) {
+      if (signedBy !== null && !signer) {
         throw new Error('Unknown group info signer.');
       }
       const key = await getGroupKey(item.id, detail.info.epoch, viewer, privateKey, cache);
