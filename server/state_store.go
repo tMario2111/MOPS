@@ -30,11 +30,13 @@ const (
 	badgerTOTPDisablePrefix          = "totp-disable:"
 	badgerLoginPrefix                = "login:"
 	badgerPasswordChangePrefix       = "password-change:"
+	badgerAccountDeletionPrefix      = "account-deletion:"
 	badgerSessionPrefix              = "session:"
 	registrationStateTTL             = 10 * time.Minute
 	verificationMaxAttempts          = 3
 	loginStateTTL                    = 10 * time.Minute
 	passwordChangeStateTTL           = 10 * time.Minute
+	accountDeletionStateTTL          = 10 * time.Minute
 	totpSetupStateTTL                = 10 * time.Minute
 	totpLoginChallengeTTL            = 5 * time.Minute
 	totpMaxAttempts                  = 5
@@ -303,6 +305,38 @@ func (s *badgerStore) takePasswordChange(id uuid.UUID) (pendingLoginState, error
 	var state pendingLoginState
 	err := s.takeJSON(badgerPasswordChangePrefix+id.String(), &state)
 	return state, err
+}
+
+func (s *badgerStore) putAccountDeletion(id uuid.UUID, state pendingLoginState) error {
+	return s.putJSON(badgerAccountDeletionPrefix+id.String(), state, accountDeletionStateTTL)
+}
+
+// takeAccountDeletion reads and deletes the state in one transaction, so a
+// deletion attempt can be finished at most once.
+func (s *badgerStore) takeAccountDeletion(id uuid.UUID) (pendingLoginState, error) {
+	var state pendingLoginState
+	err := s.takeJSON(badgerAccountDeletionPrefix+id.String(), &state)
+	return state, err
+}
+
+// deleteUserState removes the sessions of a deleted account and the state
+// stored under its user ID. Pending logins, password changes and resets are
+// stored under random IDs; they expire on their own and fail once the account
+// is gone.
+func (s *badgerStore) deleteUserState(userID uuid.UUID) error {
+	if err := s.revokeUserSessions(userID); err != nil {
+		return err
+	}
+	return s.db.Update(func(txn *badger.Txn) error {
+		for _, prefix := range []string{
+			badgerTOTPSetupPrefix, badgerTOTPLoginAttemptsPrefix, badgerTOTPDisablePrefix,
+		} {
+			if err := txn.Delete([]byte(prefix + userID.String())); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // takeJSON reads a value and deletes it in the same transaction.

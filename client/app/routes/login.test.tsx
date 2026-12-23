@@ -10,7 +10,7 @@ import Login, { meta } from './login';
 const mocks = vi.hoisted(() => ({
   apiRequest: vi.fn(),
   navigate: vi.fn(),
-  locationState: { value: null as { registeredUsername?: string; resetMessage?: string } | null },
+  locationState: { value: null as { registeredUsername?: string; notice?: string } | null },
   startOpaqueLogin: vi.fn(),
   finishOpaqueLogin: vi.fn(),
   clearOpaqueSecrets: vi.fn(),
@@ -241,7 +241,7 @@ describe('Login TOTP flow', () => {
 
   it('links to the password reset and shows its confirmation', () => {
     mocks.locationState.value = {
-      resetMessage: 'Your password was reset. Sign in with your new password.',
+      notice: 'Your password was reset. Sign in with your new password.',
     };
     const { container: root } = render(<Login />);
     container = root;

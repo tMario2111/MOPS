@@ -141,7 +141,7 @@ export default function ForgotPassword() {
         totpCode: requiresTOTP ? totpCode.trim() : undefined,
       });
       void navigate('/login', {
-        state: { resetMessage: 'Your password was reset. Sign in with your new password.' },
+        state: { notice: 'Your password was reset. Sign in with your new password.' },
       });
     } catch (finishError) {
       if (

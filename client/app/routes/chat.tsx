@@ -1207,15 +1207,28 @@ export default function Chat() {
       }
     }
 
-    async function groupChanged() {
+    async function groupChanged(chatID: string) {
       const privateKeys = getActivePrivateKeys();
       if (!privateKeys) {
         return;
       }
-      await refreshConversations(privateKeys.x25519PrivateKey);
-      if (active) {
-        setGroupReloadToken((token) => token + 1);
+      const loaded = await refreshConversations(privateKeys.x25519PrivateKey);
+      if (!active) {
+        return;
       }
+      // A direct conversation is deleted when the other member deletes their
+      // account; refreshing alone keeps conversations the server no longer lists.
+      if (
+        !loaded.direct.some((item) => item.id === chatID) &&
+        conversationsRef.current.some((item) => item.id === chatID)
+      ) {
+        setConversations((current) => current.filter((item) => item.id !== chatID));
+        if (selectedConversationIDRef.current === chatID) {
+          selectedConversationIDRef.current = null;
+          setSelectedConversationID(null);
+        }
+      }
+      setGroupReloadToken((token) => token + 1);
     }
 
     const disconnect = connectRealtime({
@@ -1225,7 +1238,7 @@ export default function Chat() {
       },
       onDisconnected: () => setIsReconnecting(true),
       onMessage: (event) => void receive(event).catch(handleError),
-      onGroupChanged: () => void groupChanged().catch(handleError),
+      onGroupChanged: (event) => void groupChanged(event.chat_id).catch(handleError),
       onSessionEnded: leaveToLogin,
     });
     return () => {

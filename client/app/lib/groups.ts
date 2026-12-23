@@ -155,7 +155,7 @@ export async function loadGroup(
   };
   if (detail.info) {
     const signedBy = detail.info.updated_by;
-    // Info whose signer reset their password has no
+    // Info whose signer deleted their account or reset their password has no
     // signer until the next key rotation signs it again.
     const signer = signedBy === null ? null : memberSigningKey(group, signedBy, viewer);
     try {

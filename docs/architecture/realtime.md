@@ -34,8 +34,10 @@ exactly as it does for history.
 Group changes are announced with
 `{ "type": "group_changed", "chat_id": "<uuid>" }`; see
 [groups](groups.md#real-time-events). The same event tells the members of a
-direct conversation that it needs, or has, a new key after a password reset;
-clients reload their conversations on it.
+direct conversation that it needs, or has, a new key after a password reset,
+or that it was deleted because the other member deleted their account. Clients
+reload their conversations on it and drop a direct conversation the server no
+longer lists.
 
 ## Offline delivery
 

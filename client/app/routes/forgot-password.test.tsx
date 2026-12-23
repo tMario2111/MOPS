@@ -110,7 +110,7 @@ describe('ForgotPassword', () => {
       totpCode: undefined,
     });
     expect(mocks.navigate).toHaveBeenCalledWith('/login', {
-      state: { resetMessage: 'Your password was reset. Sign in with your new password.' },
+      state: { notice: 'Your password was reset. Sign in with your new password.' },
     });
   });
 

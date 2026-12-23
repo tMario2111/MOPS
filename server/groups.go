@@ -59,7 +59,7 @@ type groupInfoResponse struct {
 	Signature  string `json:"signature"`
 	Epoch      int    `json:"epoch"`
 	// UpdatedBy is null when the account that signed the info no longer has
-	// the key it signed with: it reset its password.
+	// the key it signed with: it was deleted or reset its password.
 	UpdatedBy *string `json:"updated_by"`
 }
 

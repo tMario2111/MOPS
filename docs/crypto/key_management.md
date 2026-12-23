@@ -82,7 +82,7 @@ their Ed25519 key. Members verify the signature against `updated_by`'s key
 before decrypting, so the server can neither read nor forge the name.
 
 A signature can only be checked while the signer's Ed25519 key exists. When the
-signer resets their password, the server clears
+signer deletes their account or resets their password, the server clears
 `info_updated_by` and sets `rotation_required`, and returns the info with
 `updated_by: null`. Members then decrypt it without a signature check. The
 authenticated encryption still proves that it was written by someone holding
@@ -179,6 +179,17 @@ is rotated:
 
 The contact who did not reset sees **key changed** and must accept the new keys
 before the conversation can be rotated or used.
+
+## Account deletion
+
+Deleting an account removes its wrapped private keys, its public keys and every
+chat key sealed to it; see
+[authentication](../architecture/authentication.md#account-deletion). Its
+direct conversations are deleted with their messages and attachments. In each
+group it was in, its messages are deleted and the key is rotated lazily, as when
+a member leaves, because the deleted account knew the current key. Copies of
+old chat keys and decrypted messages that other members already hold are
+outside the server's reach.
 
 ## TOTP encryption key
 

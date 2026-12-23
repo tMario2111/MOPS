@@ -24,7 +24,7 @@ export interface EncryptedGroupInfo {
   epoch: number;
   /**
    * The member who signed the info, or null when that member's signing key is
-   * gone because they reset their password.
+   * gone because they deleted their account or reset their password.
    */
   updated_by: string | null;
 }

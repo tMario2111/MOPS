@@ -556,6 +556,24 @@ describe('Chat', () => {
     expect(root.querySelector('aside li')?.textContent).toContain('Elsewhere');
   });
 
+  it('drops a direct conversation whose other member deleted their account', async () => {
+    mocks.conversations = [conversation(), conversation('chat-2', 'friend-2', 'another_friend')];
+    const root = mountChat();
+    await settle();
+    expect(root.querySelector('aside')?.textContent).toContain('friend_user');
+
+    mocks.conversations = [conversation('chat-2', 'friend-2', 'another_friend')];
+    await act(async () => {
+      realtime().onGroupChanged?.({ type: 'group_changed', chat_id: 'chat-1' });
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(root.querySelector('aside')?.textContent).not.toContain('friend_user');
+    expect(root.querySelector('aside')?.textContent).toContain('another_friend');
+    expect(root.textContent).toContain('Choose a conversation');
+  });
+
   it('adds a conversation when its first message arrives', async () => {
     const root = mountChat();
     await settle();
@@ -1467,7 +1485,7 @@ describe('Chat', () => {
       expect(root.textContent).toContain('2 members · Weekly plans');
     });
 
-    it('reads group info whose signer reset their password', async () => {
+    it('reads group info whose signer deleted their account', async () => {
       const item = groupItem('group-1', 'Book club');
       const unsigned = { ...item.info, updated_by: null };
       mocks.conversations = [{ ...item, info: unsigned }];

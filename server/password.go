@@ -74,16 +74,6 @@ func (h *authHandler) passwordChangeStart(c *gin.Context) {
 		return
 	}
 
-	loginBytes, err := decodeMessage(request.OpaqueLoginRequest, maxOpaqueMessage)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "invalid opaque_login_request")
-		return
-	}
-	ke1, err := h.opaqueServer.Deserialize.KE1(loginBytes)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "invalid OPAQUE login request")
-		return
-	}
 	registrationBytes, err := decodeMessage(request.OpaqueRegistrationRequest, maxOpaqueMessage)
 	if err != nil {
 		respondError(c, http.StatusBadRequest, "invalid opaque_registration_request")
@@ -94,24 +84,8 @@ func (h *authHandler) passwordChangeStart(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid OPAQUE registration request")
 		return
 	}
-	recordBytes, err := decodeMessage(user.OpaqueRecord, maxOpaqueMessage)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "stored OPAQUE record is invalid")
-		return
-	}
-	record, err := h.opaqueServer.Deserialize.RegistrationRecord(recordBytes)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "stored OPAQUE record is invalid")
-		return
-	}
-
-	// The credential identifier stays the username, as in registration and login.
-	ke2, output, err := h.opaqueServer.GenerateKE2(ke1, &opaque.ClientRecord{
-		RegistrationRecord:   record,
-		CredentialIdentifier: []byte(user.Username),
-	})
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "could not process OPAQUE login request")
+	proof, loginResponse, ok := h.startPasswordProof(c, user, request.OpaqueLoginRequest, "opaque_login_request")
+	if !ok {
 		return
 	}
 	registrationResponse, err := h.opaqueServer.RegistrationResponse(registrationRequest, []byte(user.Username), nil)
@@ -121,19 +95,83 @@ func (h *authHandler) passwordChangeStart(c *gin.Context) {
 	}
 
 	id := uuid.New()
-	if err := h.state.putPasswordChange(id, pendingLoginState{
-		UserID:            user.ID,
-		ExpectedClientMAC: encodeMessage(output.ClientMAC),
-		Created:           time.Now().UTC(),
-	}); err != nil {
+	if err := h.state.putPasswordChange(id, proof); err != nil {
 		respondError(c, http.StatusInternalServerError, "could not store password change state")
 		return
 	}
 	c.JSON(http.StatusOK, passwordChangeStartResponse{
 		ChangeID:                   id.String(),
-		OpaqueLoginResponse:        encodeMessage(ke2.Serialize()),
+		OpaqueLoginResponse:        loginResponse,
 		OpaqueRegistrationResponse: encodeMessage(registrationResponse.Serialize()),
 	})
+}
+
+// startPasswordProof answers the first message of an OPAQUE login with which
+// a signed-in user proves their password before a sensitive change. It returns
+// the state to keep until the proof is finished and the encoded response, and
+// writes the error response itself when it fails. field names the request
+// field that carried encodedKE1.
+func (h *authHandler) startPasswordProof(c *gin.Context, user User, encodedKE1, field string) (pendingLoginState, string, bool) {
+	loginBytes, err := decodeMessage(encodedKE1, maxOpaqueMessage)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid "+field)
+		return pendingLoginState{}, "", false
+	}
+	ke1, err := h.opaqueServer.Deserialize.KE1(loginBytes)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid OPAQUE login request")
+		return pendingLoginState{}, "", false
+	}
+	recordBytes, err := decodeMessage(user.OpaqueRecord, maxOpaqueMessage)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "stored OPAQUE record is invalid")
+		return pendingLoginState{}, "", false
+	}
+	record, err := h.opaqueServer.Deserialize.RegistrationRecord(recordBytes)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "stored OPAQUE record is invalid")
+		return pendingLoginState{}, "", false
+	}
+
+	// The credential identifier stays the username, as in registration and login.
+	ke2, output, err := h.opaqueServer.GenerateKE2(ke1, &opaque.ClientRecord{
+		RegistrationRecord:   record,
+		CredentialIdentifier: []byte(user.Username),
+	})
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "could not process OPAQUE login request")
+		return pendingLoginState{}, "", false
+	}
+	return pendingLoginState{
+		UserID:            user.ID,
+		ExpectedClientMAC: encodeMessage(output.ClientMAC),
+		Created:           time.Now().UTC(),
+	}, encodeMessage(ke2.Serialize()), true
+}
+
+// finishPasswordProof checks the last message of a login started with
+// startPasswordProof and writes the error response itself when it fails.
+func (h *authHandler) finishPasswordProof(c *gin.Context, proof pendingLoginState, encodedKE3 string) bool {
+	finishBytes, err := decodeMessage(encodedKE3, maxOpaqueMessage)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid opaque_finish")
+		return false
+	}
+	ke3, err := h.opaqueServer.Deserialize.KE3(finishBytes)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid OPAQUE login finish")
+		return false
+	}
+	expectedMAC, err := decodeMessage(proof.ExpectedClientMAC, maxOpaqueMessage)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "stored password proof is invalid")
+		return false
+	}
+	if err := h.opaqueServer.LoginFinish(ke3, expectedMAC); err != nil {
+		respondError(c, http.StatusUnauthorized, "current password is incorrect")
+		return false
+	}
+	return true
 }
 
 // POST /api/auth/password/change/finish
@@ -163,23 +201,7 @@ func (h *authHandler) passwordChangeFinish(c *gin.Context) {
 		return
 	}
 
-	finishBytes, err := decodeMessage(request.OpaqueFinish, maxOpaqueMessage)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "invalid opaque_finish")
-		return
-	}
-	ke3, err := h.opaqueServer.Deserialize.KE3(finishBytes)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "invalid OPAQUE login finish")
-		return
-	}
-	expectedMAC, err := decodeMessage(state.ExpectedClientMAC, maxOpaqueMessage)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "stored password change state is invalid")
-		return
-	}
-	if err := h.opaqueServer.LoginFinish(ke3, expectedMAC); err != nil {
-		respondError(c, http.StatusUnauthorized, "current password is incorrect")
+	if !h.finishPasswordProof(c, state, request.OpaqueFinish) {
 		return
 	}
 

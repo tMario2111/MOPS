@@ -99,6 +99,8 @@ func main() {
 	protected.GET("/auth/keys", auth.accountKeys)
 	protected.POST("/auth/password/change/start", auth.passwordChangeStart)
 	protected.POST("/auth/password/change/finish", auth.passwordChangeFinish)
+	protected.POST("/auth/account/delete/start", auth.accountDeletionStart)
+	protected.POST("/auth/account/delete/finish", auth.accountDeletionFinish)
 
 	protected.POST("/friends/request", friendsHandler.sendRequest)
 	protected.GET("/friends/requests", friendsHandler.listRequests)
@@ -108,6 +110,7 @@ func main() {
 
 	chatsHandler := newChatsHandler(db)
 	chatsHandler.hub = hub
+	auth.attachmentDir = chatsHandler.attachmentDir
 	protected.GET("/ws", serveRealtime(hub, state, clientOrigin()))
 	protected.GET("/chats", chatsHandler.list)
 	protected.POST("/chats/direct", chatsHandler.openDirect)

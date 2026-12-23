@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useNavigate } from 'react-router';
 
+import { deleteAccount } from '../lib/account-deletion';
 import { ApiError, apiRequest } from '../lib/api';
 import { clearActivePrivateKeys } from '../lib/crypto-session';
 import { isPasswordBlocked, loadPasswordBlocklist } from '../lib/password-blocklist';
@@ -120,6 +121,7 @@ export default function Account() {
               onEnabledChange={(enabled) => setUser({ ...user, totp_enabled: enabled })}
             />
             <PasswordSettings totpEnabled={user.totp_enabled} />
+            <DeleteAccountSettings user={user} />
           </>
         )}
 
@@ -525,6 +527,126 @@ function PasswordSettings({ totpEnabled }: { totpEnabled: boolean }) {
       </form>
     </section>
   );
+}
+
+function DeleteAccountSettings({ user }: { user: CurrentUser }) {
+  const navigate = useNavigate();
+  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [code, setCode] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const confirmed = confirmation.trim() === user.username;
+
+  async function submitDeletion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    if (!confirmed) {
+      setError('Type your username to confirm.');
+      return;
+    }
+    if (user.totp_enabled && code.trim() === '') {
+      setError('Enter an authenticator or recovery code.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await deleteAccount({
+        userID: user.id,
+        username: user.username,
+        password,
+        totpCode: user.totp_enabled ? code.trim() : undefined,
+      });
+      void navigate('/login', {
+        replace: true,
+        state: { notice: 'Your account and its data were deleted.' },
+      });
+    } catch (deletionError) {
+      setError(toAccountDeletionMessage(deletionError));
+      setBusy(false);
+    }
+  }
+
+  const inputClass = 'w-full rounded-md border border-slate-300 px-3 py-2';
+  return (
+    <section className="space-y-4 rounded-md border border-red-200 p-4">
+      <div>
+        <h2 className="font-semibold text-red-700">Delete account</h2>
+        <p className="mt-1 text-sm text-slate-600">
+          This permanently deletes your account, your direct conversations, the messages you sent in
+          groups, your friends list and your keys. It cannot be undone. Groups you are in keep their
+          other members and get a new key.
+        </p>
+      </div>
+
+      {error && (
+        <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+          {error}
+        </p>
+      )}
+
+      <form className="space-y-3" onSubmit={(event) => void submitDeletion(event)}>
+        <label className="block text-sm font-medium" htmlFor="delete-account-password">
+          Password
+        </label>
+        <input
+          id="delete-account-password"
+          className={inputClass}
+          type="password"
+          autoComplete="current-password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+        <label className="block text-sm font-medium" htmlFor="delete-account-username">
+          Type <span className="font-mono">{user.username}</span> to confirm
+        </label>
+        <input
+          id="delete-account-username"
+          className={inputClass}
+          autoComplete="off"
+          spellCheck={false}
+          value={confirmation}
+          onChange={(event) => setConfirmation(event.target.value)}
+        />
+        {user.totp_enabled && (
+          <>
+            <label className="block text-sm font-medium" htmlFor="delete-account-code">
+              Authenticator or recovery code
+            </label>
+            <input
+              id="delete-account-code"
+              className={`${inputClass} font-mono`}
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(event) => setCode(event.target.value.toUpperCase())}
+            />
+          </>
+        )}
+        <button
+          className="rounded-md bg-red-700 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+          type="submit"
+          disabled={busy || password === '' || !confirmed}
+        >
+          {busy ? 'Deleting account...' : 'Delete account permanently'}
+        </button>
+      </form>
+    </section>
+  );
+}
+
+function toAccountDeletionMessage(error: unknown): string {
+  if (error instanceof IncorrectPasswordError) return 'Your password is incorrect.';
+  if (error instanceof ApiError) {
+    if (error.status === 401) return 'That authenticator or recovery code was not accepted.';
+    if (error.status === 429) {
+      return 'Too many incorrect codes. Please wait 15 minutes before trying again.';
+    }
+    if (error.status === 409 || error.status === 410) {
+      return 'Your account changed while it was being deleted. Please try again.';
+    }
+  }
+  if (error instanceof Error) return error.message;
+  return 'Could not delete your account. Please try again.';
 }
 
 function toPasswordChangeMessage(error: unknown): string {

@@ -342,9 +342,53 @@ before the reset. This is the "regenerating the identity" option of
 The next member to open each conversation creates its new key; see
 [key management](../crypto/key_management.md#password-change-and-reset).
 
-## Second factor for password changes
+## Account deletion
 
-When TOTP is enabled, both flows require an authenticator or recovery code. A
+Covers `FR-AUTH-08` and the erasure right of `NFR-PRV-04`. A signed-in user
+deletes the account from the account page. The deletion is permanent: there is
+no soft delete and no grace period.
+
+1. The client starts an OPAQUE login with the password and sends it to
+   `POST /api/auth/account/delete/start`. The server answers with the KE2
+   response and a `deletion_id`; the pending state is stored in Badger for 10
+   minutes. A stolen session alone therefore cannot delete the account.
+2. The client finishes the login and sends
+   `POST /api/auth/account/delete/finish` with the `deletion_id`, the KE3
+   proof, the username typed as confirmation and, when TOTP is enabled, an
+   authenticator or recovery code.
+3. The server takes the pending state once, checks the KE3 proof (`401` if the
+   password is wrong), the typed username (`400`) and the second factor.
+4. In one transaction it locks the account row, checking that the OPAQUE record
+   is still the one the proof was made against (`409` after a concurrent
+   password change or reset), and deletes:
+   - the user's direct conversations, including the other member's messages,
+     since a conversation with a deleted account cannot continue;
+   - the messages the user sent in groups, their wrapped chat keys and their
+     memberships. Groups left without members are deleted. In the others the
+     longest-standing member becomes admin if the user was the last one, and
+     the key is rotated as when a member leaves. Group info the user signed
+     loses its signer (`info_updated_by` is cleared) until that rotation signs
+     it again;
+   - the user's friendships, friend requests and blocks, in both directions;
+   - the account row, with its OPAQUE record, wrapped private keys, public keys
+     and TOTP secret.
+
+   Columns that only record who did something (`chats.created_by`,
+   `admin_audit_log.admin_id`) are set to NULL.
+5. After the commit the server deletes the encrypted attachments of the deleted
+   direct conversations, revokes every session, deletes the user's TOTP state
+   in Badger, closes their WebSocket connections, clears the session cookie,
+   and sends `group_changed` to the members of the affected conversations.
+6. The client clears the unlocked private keys and the contact verifications
+   stored for the account in `localStorage`, and returns to the login page.
+
+The username and email address can be registered again afterwards. Messages
+that other members already decrypted stay on their devices until they reload.
+
+## Second factor for account changes
+
+When TOTP is enabled, password change, password reset and account deletion
+require an authenticator or recovery code. A
 missing code answers `401` with `requires_totp: true`; a wrong one answers `401`
 with `attempts_remaining`. The attempts share the `totp-disable:` counter, five
 attempts per 15 minutes, after which the server answers `429`. An accepted code
@@ -361,9 +405,10 @@ Badger stores short-lived protocol state:
 | TOTP setup state | `totp-setup:` | 10 minutes |
 | TOTP login challenge | `totp-login:` | 5 minutes |
 | TOTP login failed-attempt lockout | `totp-login-attempts:` | 15 minutes |
-| TOTP disable and password-change second-factor lockout | `totp-disable:` | 15 minutes |
+| Second-factor lockout for disabling TOTP and account changes | `totp-disable:` | 15 minutes |
 | Password change state | `password-change:` | 10 minutes |
 | Password reset state | `password-reset:` | 10 minutes |
+| Account deletion state | `account-deletion:` | 10 minutes |
 
 Registration state includes the pending identity, a hash of the email
 verification code, the invalid-attempt count, and the verification status.
@@ -374,8 +419,8 @@ from resetting the five-attempt limit.
 Password reset state holds the user ID (none when no account matched), a hash
 of the reset code, the invalid-attempt count, and the verification status.
 
-Registration, login, password change and password reset state is deleted after
-successful completion.
+Registration, login, password change, password reset and account deletion
+state is deleted after successful completion.
 
 ## Sessions
 

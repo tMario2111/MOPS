@@ -63,7 +63,7 @@ export default function Login() {
   const [usingRecoveryCode, setUsingRecoveryCode] = useState(false);
   const [pendingPassword, setPendingPassword] = useState('');
   const registeredUsername = getRegisteredUsername(location.state);
-  const resetMessage = getStateString(location.state, 'resetMessage');
+  const notice = getStateString(location.state, 'notice');
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -237,9 +237,9 @@ export default function Login() {
             Account created for {registeredUsername}. You can sign in now.
           </p>
         )}
-        {!totpChallengeID && resetMessage && (
+        {!totpChallengeID && notice && (
           <p className="rounded-lg bg-accent-soft px-3 py-2 text-sm text-accent" role="status">
-            {resetMessage}
+            {notice}
           </p>
         )}
 

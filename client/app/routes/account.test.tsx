@@ -7,14 +7,21 @@ import { IncorrectPasswordError } from '../lib/password-change';
 import { cleanup, click, render, setInputValue, settle, submit } from '../../test/test-utils';
 import Account, { meta } from './account';
 
-const { apiRequestMock, navigateMock, changePasswordMock, isPasswordBlockedMock } = vi.hoisted(
-  () => ({
-    apiRequestMock: vi.fn(),
-    navigateMock: vi.fn(),
-    changePasswordMock: vi.fn(),
-    isPasswordBlockedMock: vi.fn(),
-  })
-);
+const {
+  apiRequestMock,
+  navigateMock,
+  changePasswordMock,
+  isPasswordBlockedMock,
+  deleteAccountMock,
+} = vi.hoisted(() => ({
+  apiRequestMock: vi.fn(),
+  navigateMock: vi.fn(),
+  changePasswordMock: vi.fn(),
+  isPasswordBlockedMock: vi.fn(),
+  deleteAccountMock: vi.fn(),
+}));
+
+vi.mock('../lib/account-deletion', () => ({ deleteAccount: deleteAccountMock }));
 
 vi.mock('../lib/password-change', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/password-change')>();
@@ -441,5 +448,107 @@ describe('Account password change', () => {
     await renderAccount();
     await fillAndSubmit({});
     expect(container?.textContent).toContain(message);
+  });
+});
+
+describe('Account deletion', () => {
+  let container: HTMLElement | undefined;
+
+  beforeEach(() => {
+    apiRequestMock.mockReset();
+    navigateMock.mockReset();
+    deleteAccountMock.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    if (container) cleanup(container);
+    container = undefined;
+  });
+
+  async function renderAccount(initialUser = user) {
+    apiRequestMock.mockResolvedValueOnce(initialUser);
+    container = render(<Account />).container;
+    await settle();
+  }
+
+  function input(id: string): HTMLInputElement {
+    const element = container?.querySelector<HTMLInputElement>(`#${id}`);
+    if (!element) throw new Error(`Missing input: ${id}`);
+    return element;
+  }
+
+  function deleteButton(): HTMLButtonElement {
+    const form = input('delete-account-password').closest('form');
+    const button = form?.querySelector<HTMLButtonElement>('button[type="submit"]');
+    if (!button) throw new Error('Missing delete button');
+    return button;
+  }
+
+  async function fillAndSubmit(values: { password?: string; username?: string; code?: string }) {
+    setInputValue(input('delete-account-password'), values.password ?? 'my password');
+    setInputValue(input('delete-account-username'), values.username ?? user.username);
+    if (values.code !== undefined) setInputValue(input('delete-account-code'), values.code);
+    const form = input('delete-account-password').closest('form');
+    if (!form) throw new Error('Missing deletion form');
+    await submit(form);
+    await settle();
+  }
+
+  it('deletes the account after the username is typed and signs out', async () => {
+    await renderAccount();
+    setInputValue(input('delete-account-password'), 'my password');
+    setInputValue(input('delete-account-username'), 'someone_else');
+    await settle();
+    expect(deleteButton().disabled).toBe(true);
+
+    await fillAndSubmit({});
+    expect(deleteAccountMock).toHaveBeenCalledWith({
+      userID: user.id,
+      username: user.username,
+      password: 'my password',
+      totpCode: undefined,
+    });
+    expect(navigateMock).toHaveBeenCalledWith('/login', {
+      replace: true,
+      state: { notice: 'Your account and its data were deleted.' },
+    });
+  });
+
+  it('refuses to delete without the typed username', async () => {
+    await renderAccount();
+    await fillAndSubmit({ username: 'someone_else' });
+    expect(container?.textContent).toContain('Type your username to confirm.');
+    expect(deleteAccountMock).not.toHaveBeenCalled();
+  });
+
+  it('asks for a second factor when TOTP is enabled', async () => {
+    await renderAccount({ ...user, totp_enabled: true });
+    await fillAndSubmit({});
+    expect(container?.textContent).toContain('Enter an authenticator or recovery code.');
+    expect(deleteAccountMock).not.toHaveBeenCalled();
+
+    await fillAndSubmit({ code: 'aaaa-bbbb' });
+    expect(deleteAccountMock).toHaveBeenCalledWith(
+      expect.objectContaining({ totpCode: 'AAAA-BBBB' })
+    );
+  });
+
+  it.each([
+    [new IncorrectPasswordError(), 'Your password is incorrect.'],
+    [new ApiError('incorrect', 401), 'That authenticator or recovery code was not accepted.'],
+    [
+      new ApiError('locked', 429),
+      'Too many incorrect codes. Please wait 15 minutes before trying again.',
+    ],
+    [new ApiError('expired', 410), 'Your account changed while it was being deleted.'],
+    [new Error('Network unavailable'), 'Network unavailable'],
+    ['unknown', 'Could not delete your account. Please try again.'],
+  ])('reports a failed deletion (%s)', async (failure, message) => {
+    deleteAccountMock.mockRejectedValue(failure);
+    await renderAccount();
+    await fillAndSubmit({});
+    expect(container?.textContent).toContain(message);
+    expect(navigateMock).not.toHaveBeenCalled();
+    expect(deleteButton().disabled).toBe(false);
   });
 });

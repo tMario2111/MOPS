@@ -60,6 +60,9 @@ type authHandler struct {
 	state             *badgerStore
 	totpEncryptionKey []byte
 	hub               *realtimeHub
+	// attachmentDir is where the chat handler stores encrypted attachments,
+	// so that deleting an account can remove those of its conversations.
+	attachmentDir string
 }
 
 func newAuthHandler(db *bun.DB, state *badgerStore) (*authHandler, error) {
