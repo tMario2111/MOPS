@@ -277,6 +277,79 @@ ADD COLUMN IF NOT EXISTS totp_secret_encrypted TEXT NULL;
 
 Fresh databases include the nullable column from the Bun `User` model.
 
+## Password change
+
+A signed-in user changes the password from the account page. The account keeps
+its identity: the same public keys, the same private keys, re-wrapped.
+
+1. The client fetches `GET /api/auth/keys` and unwraps the private keys with
+   the current password. A wrong current password fails here, locally.
+2. The client re-wraps both private keys with the new password: a new Argon2id
+   salt and new XChaCha20-Poly1305 nonces, the same Argon2id parameters.
+3. The client starts an OPAQUE login with the current password and an OPAQUE
+   registration with the new one, and sends both to
+   `POST /api/auth/password/change/start`. The server answers with the KE2
+   login response, the registration response, and a `change_id`. The pending
+   state is stored in Badger for 10 minutes.
+4. The client finishes both and sends `POST /api/auth/password/change/finish`
+   with the `change_id`, the KE3 login proof, the new OPAQUE record, the
+   re-wrapped key material and, when TOTP is enabled, an authenticator or
+   recovery code.
+5. The server takes the pending state once, checks the KE3 proof (`401` if the
+   current password is wrong), refuses changed public keys, and checks the
+   second factor. It updates the record and key material with a
+   compare-and-swap on the old OPAQUE record, so two concurrent changes cannot
+   both succeed (`409`).
+6. Every other session of the account is revoked and its WebSocket connections
+   are closed. The session that made the change stays signed in.
+
+The credential identifier remains the username, so OPAQUE compatibility rules
+are unchanged.
+
+## Password reset
+
+A forgotten password cannot unwrap the old private keys, so a reset gives the
+account a **new identity**: new X25519 and Ed25519 keys. Earlier messages are no
+longer readable by the account, contacts see a key change, and every
+conversation the user is in gets a new key. The user confirms this explicitly
+before the reset. This is the "regenerating the identity" option of
+`FR-AUTH-05`; there is no recovery key.
+
+1. `POST /api/auth/password/reset/start` with `{ "identifier": "..." }`, a
+   username or an email address. The server always answers with a `reset_id`,
+   whether or not an account matches, so the endpoint does not reveal which
+   accounts exist. When an account matches, the mock email prints an
+   8-character code in the server terminal.
+2. `POST /api/auth/password/reset/verify` with the `reset_id` and the code.
+   Three wrong codes end the reset. A correct code marks it verified and
+   reports `requires_totp`.
+3. `POST /api/auth/password/reset/register` with the OPAQUE registration
+   request for the new password returns the registration response. It requires
+   a verified reset.
+4. The client generates new identity keys, wraps them with the new password,
+   and sends `POST /api/auth/password/reset/finish` with the OPAQUE record, the
+   new key material and, when TOTP is enabled, an authenticator or recovery
+   code. TOTP stays enabled after a reset.
+5. In one transaction the server replaces the record and key material
+   (compare-and-swap on the old record), deletes the user's wrapped chat keys,
+   and sets `rotation_required` on every active conversation the user is in.
+   Group info the user signed can no longer be verified with their new key, so
+   its `info_updated_by` is cleared and those groups are rotated too.
+   It then revokes all of the user's sessions, closes their WebSocket
+   connections, and sends `group_changed` to the other members of those
+   conversations.
+
+The next member to open each conversation creates its new key; see
+[key management](../crypto/key_management.md#password-change-and-reset).
+
+## Second factor for password changes
+
+When TOTP is enabled, both flows require an authenticator or recovery code. A
+missing code answers `401` with `requires_totp: true`; a wrong one answers `401`
+with `attempts_remaining`. The attempts share the `totp-disable:` counter, five
+attempts per 15 minutes, after which the server answers `429`. An accepted code
+is consumed with the same compare-and-update as when TOTP is disabled.
+
 ## Badger temporary state
 
 Badger stores short-lived protocol state:
@@ -288,7 +361,9 @@ Badger stores short-lived protocol state:
 | TOTP setup state | `totp-setup:` | 10 minutes |
 | TOTP login challenge | `totp-login:` | 5 minutes |
 | TOTP login failed-attempt lockout | `totp-login-attempts:` | 15 minutes |
-| TOTP disable lockout | `totp-disable:` | 15 minutes |
+| TOTP disable and password-change second-factor lockout | `totp-disable:` | 15 minutes |
+| Password change state | `password-change:` | 10 minutes |
+| Password reset state | `password-reset:` | 10 minutes |
 
 Registration state includes the pending identity, a hash of the email
 verification code, the invalid-attempt count, and the verification status.
@@ -296,7 +371,11 @@ TOTP login challenges contain only the user ID and challenge-local failed
 attempt count. A separate account-level counter prevents creating new challenges
 from resetting the five-attempt limit.
 
-Registration and login state is deleted after successful completion.
+Password reset state holds the user ID (none when no account matched), a hash
+of the reset code, the invalid-attempt count, and the verification status.
+
+Registration, login, password change and password reset state is deleted after
+successful completion.
 
 ## Sessions
 

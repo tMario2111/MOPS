@@ -33,7 +33,9 @@ exactly as it does for history.
 
 Group changes are announced with
 `{ "type": "group_changed", "chat_id": "<uuid>" }`; see
-[groups](groups.md#real-time-events).
+[groups](groups.md#real-time-events). The same event tells the members of a
+direct conversation that it needs, or has, a new key after a password reset;
+clients reload their conversations on it.
 
 ## Offline delivery
 

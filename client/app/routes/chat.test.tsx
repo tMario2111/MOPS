@@ -422,6 +422,61 @@ describe('Chat', () => {
     expect(textarea.value).toBe('');
   });
 
+  it('creates a new key for a conversation after a password reset', async () => {
+    mocks.conversations = [{ ...conversation(), rotation_required: true }];
+    mocks.apiRequest.mockImplementation((path: string) => {
+      if (path === '/api/chats/chat-1/rotate') {
+        mocks.conversations = [{ ...conversation(), current_epoch: 2, rotation_required: false }];
+        return Promise.resolve({ current_epoch: 2 });
+      }
+      if (path === '/api/auth/me') return Promise.resolve(currentUser);
+      if (path === '/api/auth/keys') return Promise.resolve(ownKeys);
+      if (path === '/api/friends') return Promise.resolve({ friends: mocks.friends });
+      if (path === '/api/chats') return Promise.resolve({ conversations: mocks.conversations });
+      if (path.endsWith('/messages')) return Promise.resolve({ messages: [] });
+      return Promise.resolve(undefined);
+    });
+
+    const root = mountChat();
+    await settle();
+    await settle();
+
+    expect(mocks.createChatKey).toHaveBeenCalled();
+    expect(mocks.apiRequest).toHaveBeenCalledWith('/api/chats/chat-1/rotate', {
+      body: {
+        expected_epoch: 1,
+        wrapped_keys: [
+          { user_id: currentUser.id, wrapped_key: 'wrapped-for-own-public-key' },
+          { user_id: friend.id, wrapped_key: 'wrapped-for-friend-public-key' },
+        ],
+      },
+    });
+    expect(
+      mocks.apiRequest.mock.calls.filter(([path]) => path === '/api/chats/chat-1/rotate')
+    ).toHaveLength(1);
+    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+    expect(textarea?.disabled).toBe(false);
+    expect(root.textContent).not.toContain('Updating the conversation key');
+  });
+
+  it('keeps the composer disabled while the conversation key is updated', async () => {
+    mocks.conversations = [{ ...conversation(), rotation_required: true }];
+    const baseImplementation = mocks.apiRequest.getMockImplementation();
+    mocks.apiRequest.mockImplementation((path: string, options?: unknown): Promise<unknown> =>
+      path === '/api/chats/chat-1/rotate'
+        ? new Promise(() => undefined)
+        : (baseImplementation?.(path, options) as Promise<unknown>)
+    );
+
+    const root = mountChat();
+    await settle();
+    await settle();
+
+    const textarea = root.querySelector<HTMLTextAreaElement>('[aria-label="Message"]');
+    expect(textarea?.disabled).toBe(true);
+    expect(root.textContent).toContain('Updating the conversation key');
+  });
+
   it('shows an error when sending a message fails', async () => {
     mocks.conversations = [conversation()];
     const root = mountChat();
@@ -1322,7 +1377,7 @@ describe('Chat', () => {
           nonce: 'n',
           signature: 's',
           epoch: 1,
-          updated_by: currentUser.id,
+          updated_by: currentUser.id as string | null,
         },
         latest_message: latest,
         activity_at: activity,
@@ -1410,6 +1465,25 @@ describe('Chat', () => {
       expect(thread?.textContent).toContain('Thanks');
       expect(root.querySelector('h2')?.textContent).toBe('Book club');
       expect(root.textContent).toContain('2 members · Weekly plans');
+    });
+
+    it('reads group info whose signer reset their password', async () => {
+      const item = groupItem('group-1', 'Book club');
+      const unsigned = { ...item.info, updated_by: null };
+      mocks.conversations = [{ ...item, info: unsigned }];
+      groupDetails['group-1'] = { ...groupDetail('group-1', 'Book club'), info: unsigned };
+
+      const root = mountChat();
+      await settle();
+      await settle();
+
+      expect(root.querySelector('h2')?.textContent).toBe('Book club');
+      expect(mocks.decryptGroupInfo).toHaveBeenCalledWith(
+        expect.objectContaining({ updated_by: null }),
+        'group-1',
+        expect.anything(),
+        null
+      );
     });
 
     it('shows a group whose info cannot be verified', async () => {

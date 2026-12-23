@@ -63,6 +63,7 @@ export default function Login() {
   const [usingRecoveryCode, setUsingRecoveryCode] = useState(false);
   const [pendingPassword, setPendingPassword] = useState('');
   const registeredUsername = getRegisteredUsername(location.state);
+  const resetMessage = getStateString(location.state, 'resetMessage');
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -236,6 +237,11 @@ export default function Login() {
             Account created for {registeredUsername}. You can sign in now.
           </p>
         )}
+        {!totpChallengeID && resetMessage && (
+          <p className="rounded-lg bg-accent-soft px-3 py-2 text-sm text-accent" role="status">
+            {resetMessage}
+          </p>
+        )}
 
         {totpChallengeID ? (
           <div className="space-y-3">
@@ -301,7 +307,12 @@ export default function Login() {
               <CheckboxField id="remember" defaultChecked>
                 Remember this device
               </CheckboxField>
-              <span className="text-[11px] font-medium text-accent">Forgot password?</span>
+              <Link
+                className="text-[11px] font-medium text-accent hover:underline"
+                to="/forgot-password"
+              >
+                Forgot password?
+              </Link>
             </div>
           </>
         )}
@@ -356,8 +367,12 @@ function toLoginMessage(error: unknown): string {
 }
 
 function getRegisteredUsername(state: unknown): string | null {
-  if (typeof state === 'object' && state !== null && 'registeredUsername' in state) {
-    const value: unknown = state.registeredUsername;
+  return getStateString(state, 'registeredUsername');
+}
+
+function getStateString(state: unknown, key: string): string | null {
+  if (typeof state === 'object' && state !== null && key in state) {
+    const value: unknown = (state as Record<string, unknown>)[key];
     return typeof value === 'string' ? value : null;
   }
   return null;
