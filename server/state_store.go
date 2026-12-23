@@ -29,10 +29,12 @@ const (
 	badgerTOTPLoginAttemptsPrefix    = "totp-login-attempts:"
 	badgerTOTPDisablePrefix          = "totp-disable:"
 	badgerLoginPrefix                = "login:"
+	badgerPasswordChangePrefix       = "password-change:"
 	badgerSessionPrefix              = "session:"
 	registrationStateTTL             = 10 * time.Minute
 	verificationMaxAttempts          = 3
 	loginStateTTL                    = 10 * time.Minute
+	passwordChangeStateTTL           = 10 * time.Minute
 	totpSetupStateTTL                = 10 * time.Minute
 	totpLoginChallengeTTL            = 5 * time.Minute
 	totpMaxAttempts                  = 5
@@ -291,6 +293,34 @@ func (s *badgerStore) deleteLogin(id uuid.UUID) error {
 	return s.delete(badgerLoginPrefix + id.String())
 }
 
+func (s *badgerStore) putPasswordChange(id uuid.UUID, state pendingLoginState) error {
+	return s.putJSON(badgerPasswordChangePrefix+id.String(), state, passwordChangeStateTTL)
+}
+
+// takePasswordChange reads and deletes the state in one transaction, so a
+// password change attempt can be finished at most once.
+func (s *badgerStore) takePasswordChange(id uuid.UUID) (pendingLoginState, error) {
+	var state pendingLoginState
+	err := s.takeJSON(badgerPasswordChangePrefix+id.String(), &state)
+	return state, err
+}
+
+// takeJSON reads a value and deletes it in the same transaction.
+func (s *badgerStore) takeJSON(key string, target any) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		item, err := txn.Get([]byte(key))
+		if err != nil {
+			return err
+		}
+		if err := item.Value(func(value []byte) error {
+			return json.Unmarshal(value, target)
+		}); err != nil {
+			return err
+		}
+		return txn.Delete([]byte(key))
+	})
+}
+
 func (s *badgerStore) putTOTPSetup(userID uuid.UUID, state pendingTOTPSetupState) error {
 	return s.putJSON(badgerTOTPSetupPrefix+userID.String(), state, totpSetupStateTTL)
 }
@@ -541,6 +571,12 @@ func (s *badgerStore) revokeSession(rawToken string) error {
 }
 
 func (s *badgerStore) revokeUserSessions(userID uuid.UUID) error {
+	return s.revokeUserSessionsExcept(userID, "")
+}
+
+// revokeUserSessionsExcept revokes every session of a user except the one
+// stored under keepKey (a sessionKey value). An empty keepKey revokes all.
+func (s *badgerStore) revokeUserSessionsExcept(userID uuid.UUID, keepKey string) error {
 	return s.db.Update(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.Prefix = []byte(badgerSessionPrefix)
@@ -555,7 +591,7 @@ func (s *badgerStore) revokeUserSessions(userID uuid.UUID) error {
 			}); err != nil {
 				return err
 			}
-			if state.UserID == userID {
+			if state.UserID == userID && string(key) != keepKey {
 				return txn.Delete(key)
 			}
 			return nil

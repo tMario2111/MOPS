@@ -138,6 +138,38 @@ of the unlocked Ed25519 secret key. On a mismatch the page shows an error and
 loads no conversations, because new chat keys would otherwise be wrapped to, and
 the user's own messages verified with, keys the server chose.
 
+## Password change and reset
+
+The account password only wraps the private keys; it is not part of any chat
+key. See [authentication](../architecture/authentication.md#password-change)
+for the protocol.
+
+- **Change.** The client unwraps the private keys with the current password and
+  wraps them again with the new one, under a new Argon2id salt and new nonces.
+  The public keys stay the same, and the server refuses a change that alters
+  them. Contacts see no key change and every chat key stays valid.
+- **Reset.** The old wrapped keys cannot be opened, so the client generates new
+  X25519 and Ed25519 key pairs. The server deletes the chat keys that were
+  sealed to the old X25519 key, since nobody can open them, and marks each of
+  the user's active conversations with `rotation_required`. Messages encrypted
+  under the old chat keys stay on the server but can no longer be read by the
+  account. Other members can still read them with their own copies of the old
+  keys.
+
+After a reset, sending in an affected conversation answers `409` until the key
+is rotated:
+
+- **Direct conversations.** The first member to open the conversation, once
+  they have accepted the new contact keys, creates a new chat key, seals it to
+  both members' current X25519 keys, and sends it with
+  `POST /api/chats/:id/rotate` and `{ "expected_epoch", "wrapped_keys" }`. A
+  compare-and-swap on the epoch lets only the first rotation through.
+- **Groups.** The lazy rotation after a member leaves is reused; see
+  [groups](../architecture/groups.md#leaving).
+
+The contact who did not reset sees **key changed** and must accept the new keys
+before the conversation can be rotated or used.
+
 ## TOTP encryption key
 
 Optional TOTP two-factor authentication stores its secret and recovery-code

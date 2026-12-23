@@ -4,6 +4,8 @@ import { useNavigate } from 'react-router';
 
 import { ApiError, apiRequest } from '../lib/api';
 import { clearActivePrivateKeys } from '../lib/crypto-session';
+import { isPasswordBlocked, loadPasswordBlocklist } from '../lib/password-blocklist';
+import { changePassword, IncorrectPasswordError } from '../lib/password-change';
 
 interface CurrentUser {
   id: string;
@@ -117,6 +119,7 @@ export default function Account() {
               enabled={user.totp_enabled}
               onEnabledChange={(enabled) => setUser({ ...user, totp_enabled: enabled })}
             />
+            <PasswordSettings totpEnabled={user.totp_enabled} />
           </>
         )}
 
@@ -373,6 +376,170 @@ function toTOTPSettingsMessage(error: unknown, action: 'setup' | 'enable' | 'dis
   }
   if (error instanceof Error) return error.message;
   return `Could not ${action} two-factor authentication. Please try again.`;
+}
+
+const MIN_PASSWORD_LENGTH = 12;
+
+/** Changes the password; the account keys are re-wrapped in the browser (#5). */
+function PasswordSettings({ totpEnabled }: { totpEnabled: boolean }) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void loadPasswordBlocklist().catch(() => undefined);
+  }, []);
+
+  async function submitChange(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setMessage(null);
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      setError(`Your new password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('The new passwords do not match.');
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setError('Choose a password that is different from your current one.');
+      return;
+    }
+    if (totpEnabled && code.trim() === '') {
+      setError('Enter an authenticator or recovery code.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      let blocked = false;
+      try {
+        blocked = await isPasswordBlocked(newPassword);
+      } catch (blocklistError) {
+        // As at registration, the blocklist is a safety net and must not block the change.
+        console.warn('Could not check the password against the blocklist', blocklistError);
+      }
+      if (blocked) {
+        setError('This password is commonly used. Choose a different password.');
+        return;
+      }
+      await changePassword({
+        currentPassword,
+        newPassword,
+        totpCode: totpEnabled ? code.trim() : undefined,
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setCode('');
+      setMessage('Your password was changed. Other devices were signed out.');
+    } catch (changeError) {
+      setError(toPasswordChangeMessage(changeError));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const inputClass = 'w-full rounded-md border border-slate-300 px-3 py-2';
+  return (
+    <section className="space-y-4 rounded-md border border-slate-200 p-4">
+      <div>
+        <h2 className="font-semibold">Change password</h2>
+        <p className="mt-1 text-sm text-slate-600">
+          Your password never leaves this browser. Your keys are locked again with the new password,
+          so your conversations and safety numbers stay the same.
+        </p>
+      </div>
+
+      {error && (
+        <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+          {error}
+        </p>
+      )}
+      {message && (
+        <p className="rounded-md bg-green-50 px-3 py-2 text-sm text-green-700" role="status">
+          {message}
+        </p>
+      )}
+
+      <form className="space-y-3" onSubmit={(event) => void submitChange(event)}>
+        <label className="block text-sm font-medium" htmlFor="current-password">
+          Current password
+        </label>
+        <input
+          id="current-password"
+          className={inputClass}
+          type="password"
+          autoComplete="current-password"
+          value={currentPassword}
+          onChange={(event) => setCurrentPassword(event.target.value)}
+        />
+        <label className="block text-sm font-medium" htmlFor="new-password">
+          New password
+        </label>
+        <input
+          id="new-password"
+          className={inputClass}
+          type="password"
+          autoComplete="new-password"
+          value={newPassword}
+          onChange={(event) => setNewPassword(event.target.value)}
+        />
+        <label className="block text-sm font-medium" htmlFor="confirm-new-password">
+          Confirm new password
+        </label>
+        <input
+          id="confirm-new-password"
+          className={inputClass}
+          type="password"
+          autoComplete="new-password"
+          value={confirmPassword}
+          onChange={(event) => setConfirmPassword(event.target.value)}
+        />
+        {totpEnabled && (
+          <>
+            <label className="block text-sm font-medium" htmlFor="password-change-code">
+              Authenticator or recovery code
+            </label>
+            <input
+              id="password-change-code"
+              className={`${inputClass} font-mono`}
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(event) => setCode(event.target.value.toUpperCase())}
+            />
+          </>
+        )}
+        <button
+          className="rounded-md bg-slate-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+          type="submit"
+          disabled={busy || currentPassword === '' || newPassword === ''}
+        >
+          {busy ? 'Changing password...' : 'Change password'}
+        </button>
+      </form>
+    </section>
+  );
+}
+
+function toPasswordChangeMessage(error: unknown): string {
+  if (error instanceof IncorrectPasswordError) return error.message;
+  if (error instanceof ApiError) {
+    if (error.status === 401) return 'That authenticator or recovery code was not accepted.';
+    if (error.status === 429) {
+      return 'Too many incorrect codes. Please wait 15 minutes before trying again.';
+    }
+    if (error.status === 409 || error.status === 410) {
+      return 'Your account changed while the password was being updated. Please try again.';
+    }
+  }
+  if (error instanceof Error) return error.message;
+  return 'Could not change your password. Please try again.';
 }
 
 /** Opt-in to being found by the exact email address (#49). */

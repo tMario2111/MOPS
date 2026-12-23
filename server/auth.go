@@ -571,20 +571,32 @@ func hashVerificationCode(code string) string {
 }
 
 func validateKeyMaterial(request registrationFinishRequest) error {
+	return validateAccountKeyMaterial(accountKeyMaterial{
+		PublicKey:                request.PublicKey,
+		SigningPublicKey:         request.SigningPublicKey,
+		WrappedX25519PrivateKey:  request.WrappedX25519PrivateKey,
+		WrappedEd25519PrivateKey: request.WrappedEd25519PrivateKey,
+		KeyWrapNonce:             request.KeyWrapNonce,
+		KeyWrapSalt:              request.KeyWrapSalt,
+		KeyWrapParams:            request.KeyWrapParams,
+	})
+}
+
+func validateAccountKeyMaterial(keys accountKeyMaterial) error {
 	fields := map[string]string{
-		"public_key":                  request.PublicKey,
-		"signing_public_key":          request.SigningPublicKey,
-		"wrapped_x25519_private_key":  request.WrappedX25519PrivateKey,
-		"wrapped_ed25519_private_key": request.WrappedEd25519PrivateKey,
-		"key_wrap_nonce":              request.KeyWrapNonce,
-		"key_wrap_salt":               request.KeyWrapSalt,
+		"public_key":                  keys.PublicKey,
+		"signing_public_key":          keys.SigningPublicKey,
+		"wrapped_x25519_private_key":  keys.WrappedX25519PrivateKey,
+		"wrapped_ed25519_private_key": keys.WrappedEd25519PrivateKey,
+		"key_wrap_nonce":              keys.KeyWrapNonce,
+		"key_wrap_salt":               keys.KeyWrapSalt,
 	}
 	for name, value := range fields {
 		if value == "" || len(value) > maxKeyMaterial {
 			return fmt.Errorf("%s is missing or too large", name)
 		}
 	}
-	if len(request.KeyWrapParams) == 0 {
+	if len(keys.KeyWrapParams) == 0 {
 		return errors.New("key_wrap_params is required")
 	}
 	return nil

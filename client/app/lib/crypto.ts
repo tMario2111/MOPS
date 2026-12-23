@@ -215,11 +215,53 @@ export async function generateAccountKeys(password: string): Promise<WrappedAcco
   await sodium.ready;
   requireNonEmptyPassword(password);
 
+  const x25519KeyPair = sodium.crypto_box_keypair();
+  const ed25519KeyPair = sodium.crypto_sign_keypair();
+  try {
+    return await wrapAccountPrivateKeys(
+      { x25519PrivateKey: x25519KeyPair.privateKey, ed25519PrivateKey: ed25519KeyPair.privateKey },
+      encode(x25519KeyPair.publicKey),
+      encode(ed25519KeyPair.publicKey),
+      password
+    );
+  } finally {
+    sodium.memzero(x25519KeyPair.privateKey);
+    sodium.memzero(ed25519KeyPair.privateKey);
+  }
+}
+
+/**
+ * Wraps the existing account private keys again under a key derived from a
+ * new password, with a fresh salt and fresh nonces. The identity keys do not
+ * change, so contacts keep their verified safety numbers.
+ *
+ * The caller keeps ownership of `privateKeys`; this function does not clear
+ * them.
+ */
+export async function rewrapAccountKeys(
+  privateKeys: AccountPrivateKeys,
+  publicKeys: { publicX25519Key: string; publicEd25519Key: string },
+  newPassword: string
+): Promise<WrappedAccountKeys> {
+  await sodium.ready;
+  requireNonEmptyPassword(newPassword);
+  return wrapAccountPrivateKeys(
+    privateKeys,
+    publicKeys.publicX25519Key,
+    publicKeys.publicEd25519Key,
+    newPassword
+  );
+}
+
+async function wrapAccountPrivateKeys(
+  privateKeys: AccountPrivateKeys,
+  publicX25519Key: string,
+  publicEd25519Key: string,
+  password: string
+): Promise<WrappedAccountKeys> {
   const salt = sodium.randombytes_buf(sodium.crypto_pwhash_SALTBYTES);
   const x25519Nonce = sodium.randombytes_buf(NONCE_BYTES);
   const ed25519Nonce = sodium.randombytes_buf(NONCE_BYTES);
-  const x25519KeyPair = sodium.crypto_box_keypair();
-  const ed25519KeyPair = sodium.crypto_sign_keypair();
   const keyWrapParams: KeyWrapParams = {
     algorithm: 'argon2id13',
     opsLimit: sodium.crypto_pwhash_OPSLIMIT_MODERATE,
@@ -232,16 +274,16 @@ export async function generateAccountKeys(password: string): Promise<WrappedAcco
   try {
     wrappingKey = await deriveWrappingKey(password, salt, keyWrapParams);
     return {
-      publicX25519Key: encode(x25519KeyPair.publicKey),
-      publicEd25519Key: encode(ed25519KeyPair.publicKey),
+      publicX25519Key,
+      publicEd25519Key,
       wrappedX25519PrivateKey: encryptPrivateKey(
-        x25519KeyPair.privateKey,
+        privateKeys.x25519PrivateKey,
         wrappingKey,
         x25519Nonce,
         X25519_AAD
       ),
       wrappedEd25519PrivateKey: encryptPrivateKey(
-        ed25519KeyPair.privateKey,
+        privateKeys.ed25519PrivateKey,
         wrappingKey,
         ed25519Nonce,
         ED25519_AAD
@@ -257,10 +299,6 @@ export async function generateAccountKeys(password: string): Promise<WrappedAcco
     sodium.memzero(salt);
     sodium.memzero(x25519Nonce);
     sodium.memzero(ed25519Nonce);
-    sodium.memzero(x25519KeyPair.privateKey);
-    sodium.memzero(ed25519KeyPair.publicKey);
-    sodium.memzero(ed25519KeyPair.privateKey);
-    sodium.memzero(ed25519KeyPair.publicKey);
     if (wrappingKey !== undefined) {
       sodium.memzero(wrappingKey);
     }

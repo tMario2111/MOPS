@@ -34,7 +34,7 @@ const visible = [
 const limits = [
   {
     title: 'No forward secrecy.',
-    text: 'Each conversation uses one key for all of its messages, and a group gets a new key only when its members change. If a key is ever exposed, every message encrypted with it can be read, including older ones. If your password and your encrypted private keys are exposed together, all of your conversations can be read.',
+    text: 'Each conversation uses one key for all of its messages, and it gets a new key only when the members of a group change or someone in it resets their password. If a key is ever exposed, every message encrypted with it can be read, including older ones. If your password and your encrypted private keys are exposed together, all of your conversations can be read.',
   },
   {
     title: 'You trust the server for public keys.',

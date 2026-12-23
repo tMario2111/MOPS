@@ -29,8 +29,8 @@ const (
 var blobIDPattern = regexp.MustCompile(`^[a-fA-F0-9-]{36}$`)
 
 type chatsHandler struct {
-	db  *bun.DB
-	hub *realtimeHub
+	db            *bun.DB
+	hub           *realtimeHub
 	attachmentDir string
 }
 
@@ -62,6 +62,7 @@ type chatListRow struct {
 	PeerPublicKey        string     `bun:"peer_public_key"`
 	PeerSigningPublicKey string     `bun:"peer_signing_public_key"`
 	CurrentEpoch         int        `bun:"current_epoch"`
+	RotationRequired     bool       `bun:"rotation_required"`
 	InteractionStatus    string     `bun:"interaction_status"`
 	LatestMessageID      *uuid.UUID `bun:"latest_message_id"`
 	LatestEpoch          *int       `bun:"latest_epoch"`
@@ -88,10 +89,10 @@ type chatMessageResponse struct {
 }
 
 func newChatsHandler(db *bun.DB) *chatsHandler {
-    return &chatsHandler{
-        db:            db,
-        attachmentDir: filepath.Join(os.TempDir(), "chat-attachments"),
-    }
+	return &chatsHandler{
+		db:            db,
+		attachmentDir: filepath.Join(os.TempDir(), "chat-attachments"),
+	}
 }
 
 // GET /api/chats
@@ -103,6 +104,7 @@ func (h *chatsHandler) list(c *gin.Context) {
 		SELECT c.id AS chat_id, other_user.id AS peer_id,
 			other_user.username AS peer_username, other_user.public_key AS peer_public_key,
 			other_user.signing_public_key AS peer_signing_public_key, c.current_epoch,
+			c.rotation_required,
 			CASE
 				WHEN EXISTS (
 					SELECT 1 FROM blocks
@@ -166,6 +168,7 @@ func (h *chatsHandler) list(c *gin.Context) {
 			"peer_public_key":         row.PeerPublicKey,
 			"peer_signing_public_key": row.PeerSigningPublicKey,
 			"current_epoch":           row.CurrentEpoch,
+			"rotation_required":       row.RotationRequired,
 			"interaction_status":      row.InteractionStatus,
 			"activity_at":             row.SortTime,
 		}
@@ -372,6 +375,11 @@ func (h *chatsHandler) getEpochKey(c *gin.Context) {
 	err = h.db.NewSelect().Model(&key).
 		Where("chat_id = ? AND epoch = ? AND user_id = ?", chatID, epoch, userID).
 		Scan(ctx)
+	// After a password reset the keys sealed to the old identity are gone.
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusNotFound, "conversation key not found")
+		return
+	}
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "could not fetch conversation key")
 		return
@@ -472,6 +480,10 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 		respondError(c, http.StatusNotFound, "conversation not found")
 		return
 	}
+	if chat.RotationRequired {
+		respondError(c, http.StatusConflict, "the conversation key must be rotated before sending")
+		return
+	}
 	if input.Epoch != chat.CurrentEpoch {
 		respondError(c, http.StatusConflict, "conversation key has changed; reload and try again")
 		return
@@ -488,6 +500,84 @@ func (h *chatsHandler) sendMessage(c *gin.Context) {
 	// The sender is included so that their other tabs and devices stay in sync.
 	h.hub.publish(realtimeMessageEvent{Type: "message", ChatID: chatID.String(), Message: response}, peerID, userID)
 	c.JSON(http.StatusCreated, response)
+}
+
+type directRotationRequest struct {
+	ExpectedEpoch int                    `json:"expected_epoch"`
+	WrappedKeys   []wrappedEpochKeyInput `json:"wrapped_keys"`
+}
+
+// POST /api/chats/:id/rotate moves a direct conversation to a new epoch after
+// a member reset their password. Either member may do it, with a fresh chat
+// key sealed to both members' current keys; only the first one succeeds.
+func (h *chatsHandler) rotate(c *gin.Context) {
+	userID := c.MustGet("user_id").(uuid.UUID)
+	chatID, ok := parseChatID(c)
+	if !ok {
+		return
+	}
+	var input directRotationRequest
+	if err := c.ShouldBindJSON(&input); err != nil {
+		respondError(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := c.Request.Context()
+	if !h.requireMember(c, ctx, userID, chatID) {
+		return
+	}
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the conversation key")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var chat Chat
+	if err := tx.NewSelect().Model(&chat).Where("id = ?", chatID).For("UPDATE").Scan(ctx); err != nil ||
+		chat.Type != "direct" {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
+	if !chat.RotationRequired {
+		respondError(c, http.StatusConflict, "the conversation key was already rotated")
+		return
+	}
+	if input.ExpectedEpoch != chat.CurrentEpoch {
+		respondError(c, http.StatusConflict, "the conversation changed; reload and try again")
+		return
+	}
+	var peerID uuid.UUID
+	if err := tx.NewSelect().Model((*ChatMember)(nil)).
+		Column("user_id").
+		Where("chat_id = ? AND user_id <> ? AND left_at IS NULL", chatID, userID).
+		Scan(ctx, &peerID); err != nil {
+		respondError(c, http.StatusNotFound, "conversation not found")
+		return
+	}
+	wrappedKeys, err := validateWrappedEpochKeys(input.WrappedKeys, userID, peerID)
+	if err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	epoch := chat.CurrentEpoch + 1
+	if err := insertEpochKeys(ctx, tx, chatID, epoch, wrappedKeys, time.Now().UTC()); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not store encrypted conversation keys")
+		return
+	}
+	if _, err := tx.NewUpdate().Model((*Chat)(nil)).
+		Set("current_epoch = ?", epoch).
+		Set("rotation_required = FALSE").
+		Where("id = ? AND current_epoch = ?", chatID, chat.CurrentEpoch).
+		Exec(ctx); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the conversation key")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(c, http.StatusInternalServerError, "could not rotate the conversation key")
+		return
+	}
+	h.hub.publish(realtimeGroupEvent{Type: groupChangedEventTyp, ChatID: chatID.String()}, peerID, userID)
+	c.JSON(http.StatusOK, gin.H{"current_epoch": epoch})
 }
 
 // fetchMessagePage reads one page of a chat's messages using the limit, before
@@ -749,7 +839,7 @@ func (h *chatsHandler) encryptedBlobPath(chatID uuid.UUID, blobID string) (strin
 func (h *chatsHandler) uploadEncryptedImage(c *gin.Context) {
 	userID := c.MustGet("user_id").(uuid.UUID)
 	chatID, ok := parseChatID(c)
-	if !ok{
+	if !ok {
 		return
 	}
 	ctx := c.Request.Context()
@@ -779,7 +869,7 @@ func (h *chatsHandler) uploadEncryptedImage(c *gin.Context) {
 		return
 	}
 	if c.Request.ContentLength > maxEncryptedImageBlobSize {
-		respondError(c,http.StatusRequestEntityTooLarge,"encrypted image excceds maximum allowed size")
+		respondError(c, http.StatusRequestEntityTooLarge, "encrypted image excceds maximum allowed size")
 		return
 	}
 	limitedReader := io.LimitReader(c.Request.Body, maxEncryptedImageBlobSize+1)
