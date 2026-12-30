@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -393,6 +398,382 @@ func TestGroupSendRejectsStaleEpochAndPendingRotation(t *testing.T) {
 	}
 }
 
+// The handlers construct their own chatsHandler. Redirect both the current
+// temporary directory and the optional attachment override into the test.
+func groupPhotoPath(t *testing.T, chatID, messageID uuid.UUID) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(name, root)
+	}
+	dir := filepath.Join(root, "chat-attachments")
+	t.Setenv("CHAT_ATTACHMENT_DIR", dir)
+	if got := newChatsHandler(nil).attachmentDir; filepath.Clean(got) != dir {
+		t.Fatalf("attachment directory = %q, want isolated directory %q", got, dir)
+	}
+	return filepath.Join(dir, chatID.String(), messageID.String()+".bin")
+}
+
+// Marshal the client's JSON fields independently of the server request type.
+// JSON encodes []byte as standard padded Base64, including non-UTF-8 bytes.
+func groupPhotoBody(t *testing.T, id uuid.UUID, epoch int, image []byte) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"id":               id.String(),
+		"epoch":            epoch,
+		"type":             "image",
+		"ciphertext":       encodeMessage(make([]byte, 40)),
+		"nonce":            encodeMessage(make([]byte, 24)),
+		"signature":        encodeMessage(make([]byte, 64)),
+		"client_timestamp": "2026-12-01T10:00:00Z",
+		"encrypted_image":  image,
+	})
+	if err != nil {
+		t.Fatalf("encode group photo: %v", err)
+	}
+	return string(body)
+}
+
+func expectGroupPhotoInsert(mock sqlmock.Sqlmock, chatID, sender uuid.UUID, recipients ...uuid.UUID) {
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM "chats" .*FOR UPDATE`).
+		WillReturnRows(groupChatRow(chatID, sender, 2, false))
+	mock.ExpectQuery(`SELECT .* FROM "chat_members"`).
+		WillReturnRows(groupMemberRow(chatID, sender, groupRoleAdmin, 1))
+	mock.ExpectQuery(`SELECT "chat_member"."user_id" FROM "chat_members"`).
+		WillReturnRows(activeMemberRows(append([]uuid.UUID{sender}, recipients...)...))
+	mock.ExpectQuery(`SELECT COALESCE\(MAX\(server_seq\), 0\) FROM "messages"`).
+		WillReturnRows(sqlmock.NewRows([]string{"coalesce"}).AddRow(int64(9)))
+	mock.ExpectExec(`INSERT INTO "messages".*'image'`).WillReturnResult(sqlmock.NewResult(1, 1))
+}
+
+// Bun interpolates UUIDs into the raw query. Match their order and the
+// authorization predicates independently of the production SQL constant.
+func expectGroupPhotoLookup(mock sqlmock.Sqlmock, chatID, messageID, viewer uuid.UUID) *sqlmock.ExpectedQuery {
+	return mock.ExpectQuery(
+		`SELECT m\.id FROM messages AS m JOIN chats AS g ON g\.id = m\.chat_id AND g\.type = 'group' ` +
+			`JOIN chat_members AS mine ON mine\.chat_id = m\.chat_id ` +
+			`WHERE m\.chat_id = .*` + chatID.String() + `.* AND m\.id = .*` + messageID.String() +
+			`.* AND m\.type = 'image' AND mine\.user_id = .*` + viewer.String() +
+			`.* AND mine\.left_at IS NULL AND m\.epoch BETWEEN mine\.joined_epoch AND g\.current_epoch`,
+	)
+}
+
+func expectGroupPhotoViewer(mock sqlmock.Sqlmock, chatID, viewer uuid.UUID, joinedEpoch int) {
+	mock.ExpectQuery(`SELECT .* FROM "chats"`).
+		WillReturnRows(groupChatRow(chatID, uuid.New(), 3, false))
+	mock.ExpectQuery(`SELECT .* FROM "chat_members" .*left_at IS NULL`).
+		WillReturnRows(groupMemberRow(chatID, viewer, groupRoleMember, joinedEpoch))
+}
+
+func TestGroupPhotoSendAndDownload(t *testing.T) {
+	handler, mock := newSQLMockGroupsHandler(t)
+	sender, viewer, other := uuid.New(), uuid.New(), uuid.New()
+	chatID, id := uuid.New(), uuid.New()
+	path := groupPhotoPath(t, chatID, id)
+	endpoint := "/api/groups/" + chatID.String() + "/messages"
+	param := gin.Param{Key: "id", Value: chatID.String()}
+	image := bytes.Repeat([]byte{0xff, 0x00, 0x80, 0xfa}, 8)
+	body := groupPhotoBody(t, id, 2, image)
+
+	var clients []*realtimeClient
+	for _, user := range []uuid.UUID{sender, viewer, other} {
+		client := newRealtimeClient(user, "session-"+user.String())
+		handler.hub.add(client)
+		clients = append(clients, client)
+	}
+	outsider := newRealtimeClient(uuid.New(), "outsider")
+	handler.hub.add(outsider)
+	expectGroupPhotoInsert(mock, chatID, sender, viewer, other)
+	mock.ExpectCommit()
+	sent := callGroupHandler(t, handler.sendMessage, http.MethodPost, endpoint+"?image=1", body, sender, param)
+	if sent.Code != http.StatusCreated {
+		t.Fatalf("send status = %d, response = %s", sent.Code, sent.Body.String())
+	}
+	checkEnvelope := func(raw []byte) {
+		t.Helper()
+		var msg chatMessageResponse
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("decode image message: %v", err)
+		}
+		if msg.ID != id.String() || msg.Type != "image" || msg.SenderID != sender.String() ||
+			msg.Epoch != 2 || msg.ServerSeq != 10 || msg.Ciphertext != encodeMessage(make([]byte, 40)) {
+			t.Fatalf("unexpected image envelope: %+v", msg)
+		}
+	}
+	checkNoAttachment := func(raw []byte) {
+		t.Helper()
+		if bytes.Contains(raw, []byte(`"encrypted_image"`)) ||
+			bytes.Contains(raw, []byte(base64.StdEncoding.EncodeToString(image))) {
+			t.Fatal("response or event included the attachment bytes")
+		}
+	}
+	checkEnvelope(sent.Body.Bytes())
+	checkNoAttachment(sent.Body.Bytes())
+	for i, client := range clients {
+		if len(client.events) != 1 {
+			t.Fatalf("member %d received %d events, want 1", i, len(client.events))
+		}
+		raw := <-client.events
+		checkNoAttachment(raw)
+		var event struct {
+			Type    string          `json:"type"`
+			ChatID  string          `json:"chat_id"`
+			Message json.RawMessage `json:"message"`
+		}
+		if err := json.Unmarshal(raw, &event); err != nil {
+			t.Fatalf("decode group event: %v", err)
+		}
+		if event.Type != "message" || event.ChatID != chatID.String() {
+			t.Fatalf("unexpected event: %s", raw)
+		}
+		checkEnvelope(event.Message)
+	}
+	if len(outsider.events) != 0 {
+		t.Fatal("a non-member received the group photo event")
+	}
+	if stored, err := os.ReadFile(path); err != nil || !bytes.Equal(stored, image) {
+		t.Fatalf("encrypted file mismatch, read error = %v", err)
+	}
+
+	// A member who joined in the photo's epoch can still read it after rotation.
+	expectGroupPhotoViewer(mock, chatID, viewer, 2)
+	expectGroupPhotoLookup(mock, chatID, id, viewer).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
+	got := callGroupHandler(t, handler.listMessages, http.MethodGet, endpoint+"?image="+id.String(), "", viewer, param)
+	if got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), image) {
+		t.Fatalf("download status = %d, body = %x", got.Code, got.Body.Bytes())
+	}
+	for name, want := range map[string]string{
+		"Content-Type":           "application/octet-stream",
+		"Cache-Control":          "private, no-store",
+		"X-Content-Type-Options": "nosniff",
+	} {
+		if value := got.Header().Get(name); value != want {
+			t.Errorf("%s = %q, want %q", name, value, want)
+		}
+	}
+}
+
+func TestGroupPhotoDownloadRestrictions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"removed member", http.StatusNotFound},
+		{"pre-join message", http.StatusNotFound},
+		{"missing file", http.StatusNotFound},
+		{"invalid UUID", http.StatusBadRequest},
+		{"nil UUID", http.StatusBadRequest},
+		{"lookup failure", http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, mock := newSQLMockGroupsHandler(t)
+			chatID, id, viewer := uuid.New(), uuid.New(), uuid.New()
+			path := groupPhotoPath(t, chatID, id)
+			image := bytes.Repeat([]byte{0xd7}, 32)
+			if tc.name != "missing file" {
+				// A real file must not be enough to authorize a download.
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, image, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw := id.String()
+			if tc.name == "removed member" {
+				mock.ExpectQuery(`SELECT .* FROM "chats"`).WillReturnRows(groupChatRow(chatID, uuid.New(), 3, false))
+				mock.ExpectQuery(`SELECT .* FROM "chat_members" .*left_at IS NULL`).
+					WillReturnRows(sqlmock.NewRows(groupMemberColumns))
+			} else {
+				expectGroupPhotoViewer(mock, chatID, viewer, 3)
+				switch tc.name {
+				case "invalid UUID":
+					raw = "bad-id"
+				case "nil UUID":
+					raw = uuid.Nil.String()
+				case "pre-join message":
+					expectGroupPhotoLookup(mock, chatID, id, viewer).
+						WillReturnRows(sqlmock.NewRows([]string{"id"}))
+				case "missing file":
+					expectGroupPhotoLookup(mock, chatID, id, viewer).
+						WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
+				case "lookup failure":
+					expectGroupPhotoLookup(mock, chatID, id, viewer).
+						WillReturnError(errors.New("lookup failed"))
+				}
+			}
+			got := callGroupHandler(
+				t, handler.listMessages, http.MethodGet,
+				"/api/groups/"+chatID.String()+"/messages?image="+raw, "", viewer,
+				gin.Param{Key: "id", Value: chatID.String()},
+			)
+			if got.Code != tc.status || bytes.Contains(got.Body.Bytes(), image) {
+				t.Fatalf("download status = %d, want %d, body = %q", got.Code, tc.status, got.Body.Bytes())
+			}
+		})
+	}
+}
+
+func TestGroupPhotoSendRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		epoch    int
+		rotation bool
+		member   bool
+		status   int
+	}{
+		{"stale epoch", 1, false, true, http.StatusConflict},
+		{"pending rotation", 2, true, true, http.StatusConflict},
+		{"non-member", 2, false, false, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, mock := newSQLMockGroupsHandler(t)
+			sender, chatID, id := uuid.New(), uuid.New(), uuid.New()
+			path := groupPhotoPath(t, chatID, id)
+			client := newRealtimeClient(sender, "sender")
+			handler.hub.add(client)
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT .* FROM "chats" .*FOR UPDATE`).
+				WillReturnRows(groupChatRow(chatID, uuid.New(), 2, tc.rotation))
+			member := sqlmock.NewRows(groupMemberColumns)
+			if tc.member {
+				member = groupMemberRow(chatID, sender, groupRoleMember, 1)
+			}
+			mock.ExpectQuery(`SELECT .* FROM "chat_members"`).WillReturnRows(member)
+			mock.ExpectRollback()
+			got := callGroupHandler(
+				t, handler.sendMessage, http.MethodPost, "/api/groups/"+chatID.String()+"/messages?image=1",
+				groupPhotoBody(t, id, tc.epoch, make([]byte, 32)), sender,
+				gin.Param{Key: "id", Value: chatID.String()},
+			)
+			if got.Code != tc.status || len(client.events) != 0 {
+				t.Fatalf("status = %d, want %d with no events, got %d events", got.Code, tc.status, len(client.events))
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("expected no attachment after rejected send, stat error = %v", err)
+			}
+		})
+	}
+}
+
+func TestGroupPhotoFileConflictRollsBack(t *testing.T) {
+	handler, mock := newSQLMockGroupsHandler(t)
+	sender, chatID, id := uuid.New(), uuid.New(), uuid.New()
+	path := groupPhotoPath(t, chatID, id)
+	original := bytes.Repeat([]byte{0x3f}, 32)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := newRealtimeClient(sender, "sender")
+	handler.hub.add(client)
+	expectGroupPhotoInsert(mock, chatID, sender)
+	mock.ExpectRollback()
+	got := callGroupHandler(
+		t, handler.sendMessage, http.MethodPost, "/api/groups/"+chatID.String()+"/messages?image=1",
+		groupPhotoBody(t, id, 2, make([]byte, 32)), sender, gin.Param{Key: "id", Value: chatID.String()},
+	)
+	if got.Code != http.StatusInternalServerError || len(client.events) != 0 {
+		t.Fatalf("storage failure: status = %d, events = %d", got.Code, len(client.events))
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("existing attachment changed or disappeared: %v", err)
+	}
+}
+
+func TestGroupPhotoRequestValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	id := uuid.New()
+	path := "/api/groups/" + uuid.NewString() + "/messages"
+	valid := groupPhotoBody(t, id, 1, make([]byte, 32))
+	// Use independent limits to catch off-by-one errors in the handler.
+	const maxBytes = 5*1024*1024 + 16
+	for _, tc := range []struct {
+		name   string
+		body   string
+		size   int
+		status int
+	}{
+		{"one plaintext byte", "", 17, http.StatusOK},
+		{"five MiB", "", maxBytes, http.StatusOK},
+		{"tag only", "", 16, http.StatusBadRequest},
+		{"too large", "", maxBytes + 1, http.StatusRequestEntityTooLarge},
+		{"missing bytes", groupPhotoBody(t, id, 1, nil), 0, http.StatusBadRequest},
+		{"missing image flag", valid, 0, http.StatusBadRequest},
+		{"metadata only", strings.Replace(groupMessageBody(t, 1), `"type":"text"`, `"type":"image"`, 1), 0, http.StatusBadRequest},
+		{"wrong message type", strings.Replace(valid, `"type":"image"`, `"type":"text"`, 1), 0, http.StatusBadRequest},
+		{"invalid ID", strings.Replace(valid, id.String(), "not-a-uuid", 1), 0, http.StatusBadRequest},
+		{"invalid timestamp", strings.Replace(valid, "2026-12-01T10:00:00Z", "invalid", 1), 0, http.StatusBadRequest},
+		{"unknown field", `{"unexpected":1,` + valid[1:], 0, http.StatusBadRequest},
+		{"trailing JSON", valid + `{}`, 0, http.StatusBadRequest},
+		{"bad base64", strings.Replace(valid, `"encrypted_image":"`, `"encrypted_image":"!`, 1), 0, http.StatusBadRequest},
+		{"invalid nonce", strings.Replace(valid, `"nonce":"`, `"nonce":"!`, 1), 0, http.StatusBadRequest},
+		{"oversized stream", "", 0, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, url := tc.body, path+"?image=1"
+			if tc.size > 0 {
+				body = groupPhotoBody(t, id, 1, bytes.Repeat([]byte{0xff}, tc.size))
+			}
+			if tc.name == "missing image flag" || tc.name == "metadata only" {
+				url = path
+			}
+			if tc.name == "oversized stream" {
+				body = strings.Repeat(" ", maxGroupImageBody+1)
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			if tc.name == "oversized stream" {
+				c.Request.ContentLength = -1
+			}
+			input, messageID, _, image, ok := readGroupMessage(c)
+			c.Writer.WriteHeaderNow()
+			if ok != (tc.status == http.StatusOK) || w.Code != tc.status {
+				t.Fatalf("ok = %v, status = %d, want %d, response = %s", ok, w.Code, tc.status, w.Body.String())
+			}
+			if ok && (messageID != id || input.Type != "image" || len(image) != tc.size) {
+				t.Errorf("decoded ID = %v, type = %q, bytes = %d", messageID, input.Type, len(image))
+			}
+		})
+	}
+}
+
+func TestGroupPhotoHistoryReturnsOnlyEnvelope(t *testing.T) {
+	handler, mock := newSQLMockGroupsHandler(t)
+	chatID, id, sender, viewer := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	expectGroupPhotoViewer(mock, chatID, viewer, 2)
+	metadata := encodeMessage(make([]byte, 40))
+	rows := sqlmock.NewRows([]string{
+		"id", "chat_id", "sender_id", "type", "epoch", "ciphertext", "nonce",
+		"signature", "client_timestamp", "server_seq",
+	}).AddRow(id, chatID, sender, "image", 2, metadata, encodeMessage(make([]byte, 24)),
+		encodeMessage(make([]byte, 64)), time.Now().UTC(), int64(10))
+	mock.ExpectQuery(`SELECT .* FROM "messages" .*epoch >= 2`).WillReturnRows(rows)
+	got := callGroupHandler(
+		t, handler.listMessages, http.MethodGet, "/api/groups/"+chatID.String()+"/messages", "",
+		viewer, gin.Param{Key: "id", Value: chatID.String()},
+	)
+	if got.Code != http.StatusOK || strings.Contains(got.Body.String(), `"encrypted_image"`) {
+		t.Fatalf("unexpected history response: %d %s", got.Code, got.Body.String())
+	}
+	var page struct {
+		Messages []chatMessageResponse `json:"messages"`
+	}
+	if err := json.Unmarshal(got.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if len(page.Messages) != 1 || page.Messages[0].ID != id.String() ||
+		page.Messages[0].Type != "image" || page.Messages[0].Ciphertext != metadata {
+		t.Fatalf("unexpected image history: %+v", page.Messages)
+	}
+}
+
 func TestListConversationsIncludesGroupsByRecentActivity(t *testing.T) {
 	handler, mock := newSQLMockChatsHandler(t)
 	userID, peerID, directID, groupID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -463,19 +844,29 @@ func TestDirectEndpointsRefuseGroupChats(t *testing.T) {
 		t.Fatalf("status = %d, response = %s", recorder.Code, recorder.Body.String())
 	}
 
-	// Image attachments are only uploaded to and served from direct chats.
-	for name, handle := range map[string]gin.HandlerFunc{
-		"upload":   handler.uploadEncryptedImage,
-		"download": handler.downloadEncryptedAttachment,
+	// Group photo support must not open the direct attachment endpoints to groups.
+	for _, tc := range []struct {
+		name    string
+		handler gin.HandlerFunc
+		method  string
+		blobID  string
+	}{
+		{"upload", handler.uploadEncryptedImage, http.MethodPost, ""},
+		{"download", handler.downloadEncryptedAttachment, http.MethodGet, uuid.NewString()},
 	} {
 		mock.ExpectQuery(`SELECT count\(\*\) FROM "chat_members" .*JOIN chats AS direct_chat .*'direct'`).
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-		recorder = callChatHandler(
-			t, handle, http.MethodPost, "/api/chats/"+chatID.String()+"/attachments",
-			chatID.String(), "", userID,
+		path := "/api/chats/" + chatID.String() + "/attachments"
+		if tc.blobID != "" {
+			path += "/" + tc.blobID
+		}
+		recorder = callGroupHandler(
+			t, tc.handler, tc.method, path, "", userID,
+			gin.Param{Key: "id", Value: chatID.String()},
+			gin.Param{Key: "blobId", Value: tc.blobID},
 		)
 		if recorder.Code != http.StatusNotFound {
-			t.Fatalf("%s: status = %d, response = %s", name, recorder.Code, recorder.Body.String())
+			t.Fatalf("%s: status = %d, response = %s", tc.name, recorder.Code, recorder.Body.String())
 		}
 	}
 }

@@ -1,12 +1,22 @@
 import { apiRequest } from './api';
 import { decryptGroupInfo, type EncryptedGroupInfo } from './group-crypto';
-import { decryptTextMessage, unwrapChatKey, type EncryptedTextMessage } from './message-crypto';
+import {
+  decryptImageMetadata,
+  decryptTextContent,
+  unwrapChatKey,
+  type EncryptedImageMessage,
+  type EncryptedTextMessage,
+  type TextContent,
+} from './message-crypto';
+
+import {
+  checkGroupImageMetadata,
+  type GroupPhoto,
+} from './group-images';
 
 export type GroupRole = 'admin' | 'member';
 
-export interface GroupMessage extends EncryptedTextMessage {
-  server_seq: number;
-}
+export type GroupMessage = (EncryptedTextMessage | EncryptedImageMessage) & { server_seq: number };
 
 export interface GroupMember {
   id: string;
@@ -116,19 +126,59 @@ export function memberName(
   return member?.username ?? 'Former member';
 }
 
-export async function decryptGroupMessage(
+type MessageGroup = Pick<GroupConversation, 'id' | 'members' | 'former_members'> &
+  Partial<Pick<GroupConversation, 'joined_epoch' | 'current_epoch'>>;
+
+/** Check the membership boundary before using even a cached key. */
+export function canReadGroupEpoch(
+  group: MessageGroup,
+  viewer: GroupViewer,
+  epoch: number
+): boolean {
+  const own = group.members.find((member) => member.id === viewer.id);
+  if (!own) return false;
+  const first = Math.max(1, group.joined_epoch ?? own.joined_epoch, own.joined_epoch);
+  return Number.isSafeInteger(epoch) && epoch >= first && epoch <= (group.current_epoch ?? Infinity);
+}
+
+/** The thread needs both the verified text and the optional encrypted reply reference. */
+export async function decryptGroupContent(
   message: GroupMessage,
-  group: Pick<GroupConversation, 'id' | 'members' | 'former_members'>,
+  group: MessageGroup,
   viewer: GroupViewer,
   privateKey: Uint8Array,
   cache: Map<string, Uint8Array>
-): Promise<string> {
+): Promise<TextContent & { photo?: GroupPhoto }> {
+  if (!canReadGroupEpoch(group, viewer, message.epoch)) {
+    throw new Error('Message outside accessible group history.');
+  }
   const signingKey = memberSigningKey(group, message.sender_id, viewer);
   if (!signingKey) {
     throw new Error('Message sender is not a member of this group.');
   }
   const key = await getGroupKey(group.id, message.epoch, viewer, privateKey, cache);
-  return decryptTextMessage(message, group.id, key, signingKey);
+  if (message.type === 'image') {
+    const metadata = await decryptImageMetadata(message, group.id, key, signingKey);
+    checkGroupImageMetadata(group.id, message.id, metadata);
+    return {
+      text: 'Sent a photo',
+      photo: { message, metadata },
+      ...(metadata.replyToId && { replyToId: metadata.replyToId }),
+    };
+  }
+  return decryptTextContent(message, group.id, key, signingKey);
+}
+
+/** Keep the string API used by the sidebar and live previews. */
+export async function decryptGroupMessage(
+  message: GroupMessage,
+  group: MessageGroup,
+  viewer: GroupViewer,
+  privateKey: Uint8Array,
+  cache: Map<string, Uint8Array>
+): Promise<string> {
+  const content = await decryptGroupContent(message, group, viewer, privateKey, cache);
+  return content.text;
 }
 
 /** Loads a group's members and decrypts its info and latest message. */
@@ -153,7 +203,7 @@ export async function loadGroup(
     description: '',
     preview: 'No messages yet',
   };
-  if (detail.info) {
+  if (detail.info && canReadGroupEpoch(group, viewer, detail.info.epoch)) {
     const signer = memberSigningKey(group, detail.info.updated_by, viewer);
     try {
       if (!signer) {

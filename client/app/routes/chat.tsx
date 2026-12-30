@@ -14,6 +14,13 @@ import {
   groupInitials,
   type GroupMessageListener,
 } from '../components/group-conversation';
+import {
+  MessageBubble,
+  Quote,
+  jumpToMessage,
+  type RenderedMessage,
+} from '../components/message-bubble';
+import { ChatPhoto, PaperclipIcon } from '../components/chat-photo';
 import { Sidebar } from '../components/sidebar';
 import { ApiError, apiRequest, getApiBaseUrl } from '../lib/api';
 import { catchUpCursor, mergeConversations, mergeMessages } from '../lib/chat-sync';
@@ -42,7 +49,8 @@ import {
 import {
   clearChatKey,
   createChatKey,
-  decryptTextMessage,
+  decryptTextContent,
+  type TextContent,
   encryptTextMessage,
   unwrapChatKey,
   wrapChatKey,
@@ -143,18 +151,6 @@ interface UploadAttachmentResponse {
 /** The server's default page size for message history. */
 const MESSAGE_PAGE_SIZE = 50;
 
-interface RenderedMessage {
-  id: string;
-  chat_id: string;
-  sender_id: string;
-  kind: 'text' | 'image';
-  text: string;
-  imageUrl?: string;
-  imageAlt?: string;
-  client_timestamp: string;
-  server_seq: number;
-}
-
 async function getChatKey(
   chatID: string,
   epoch: number,
@@ -203,7 +199,7 @@ async function decryptMessage(
   accountPublicKey: string,
   accountPrivateKey: Uint8Array,
   keyCache: Map<string, Uint8Array>
-): Promise<string> {
+): Promise<TextContent> {
   const senderSigningKey = resolveSenderSigningKey(
     message.sender_id,
     conversation,
@@ -224,9 +220,9 @@ async function decryptMessage(
       chatKey,
       senderSigningKey
     );
-    return 'Sent a photo';
+    return { text: 'Sent a photo' };
   }
-  return decryptTextMessage(
+  return decryptTextContent(
     message as EncryptedTextMessage,
     conversation.id,
     chatKey,
@@ -243,8 +239,7 @@ async function fetchAndDecryptImageUrl(
   accountPrivateKey: Uint8Array,
   keyCache: Map<string, Uint8Array>,
   objectUrls: Map<string, string>
-): Promise<{ url: string; alt: string }> {
-  // const existingUrl = objectUrls.get(message.id);
+): Promise<{ url: string; alt: string; replyToId?: string }> {
   const senderSigningKey = resolveSenderSigningKey(
     message.sender_id,
     conversation,
@@ -278,6 +273,7 @@ async function fetchAndDecryptImageUrl(
   objectUrls.set(message.id, url);
   return {
     url,
+    ...(metadata.replyToId && { replyToId: metadata.replyToId }),
     alt: `Encrypted image from ${message.sender_id === user.id ? 'you' : conversation.peer_id}`,
   };
 }
@@ -311,6 +307,7 @@ async function renderMessage(
         text: 'Sent a photo',
         imageUrl: image.url,
         imageAlt: image.alt,
+        ...(image.replyToId && { replyToId: image.replyToId }),
         client_timestamp: message.client_timestamp,
         server_seq: message.server_seq,
       };
@@ -321,14 +318,15 @@ async function renderMessage(
         sender_id: message.sender_id,
         kind: 'text',
         text: 'Unable to verify or decrypt this image',
+        unavailable: true,
         client_timestamp: message.client_timestamp,
         server_seq: message.server_seq,
       };
     }
   }
-  let text: string;
+  let content: TextContent & { unavailable?: boolean };
   try {
-    text = await decryptMessage(
+    content = await decryptMessage(
       message,
       conversation,
       user,
@@ -338,14 +336,14 @@ async function renderMessage(
       keyCache
     );
   } catch {
-    text = 'Unable to verify or decrypt this message';
+    content = { text: 'Unable to verify or decrypt this message', unavailable: true };
   }
   return {
     id: message.id,
     chat_id: conversation.id,
     sender_id: message.sender_id,
     kind: 'text',
-    text,
+    ...content,
     client_timestamp: message.client_timestamp,
     server_seq: message.server_seq,
   };
@@ -473,7 +471,7 @@ async function loadConversationList(
         let preview = 'No messages yet';
         if (conversation.latest_message) {
           try {
-            preview = await decryptMessage(
+            const content = await decryptMessage(
               conversation.latest_message,
               conversation,
               user,
@@ -482,6 +480,7 @@ async function loadConversationList(
               accountPrivateKey,
               keyCache
             );
+            preview = content.text;
           } catch {
             preview =
               conversation.latest_message.type === 'image'
@@ -590,7 +589,16 @@ export default function Chat() {
   const [groupReloadToken, setGroupReloadToken] = useState(0);
   const [selectedConversationID, setSelectedConversationID] = useState<string | null>(null);
   const [messages, setMessages] = useState<RenderedMessage[]>([]);
-  const [draft, setDraft] = useState('');
+  const [composer, setComposer] = useState<{
+    chatId: string;
+    text: string;
+    replyToId?: string;
+  } | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [reachedStart, setReachedStart] = useState(false);
+  const historyRequest = useRef({ version: 0 });
+  const pendingJump = useRef<string | null>(null);
   const [conversationQuery, setConversationQuery] = useState('');
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
@@ -632,6 +640,14 @@ export default function Chat() {
   const selectedPeerID = selectedConversation?.peer_id;
   const selectedPeerSigningKey = selectedConversation?.peer_signing_public_key;
   const visibleMessages = messages.filter((message) => message.chat_id === selectedID);
+  const messagesById = new Map(visibleMessages.map((message) => [message.id, message] as const));
+  const firstSequence = visibleMessages[0]?.server_seq;
+  const lastMessageId = visibleMessages.at(-1)?.id;
+  const activeComposer = composer?.chatId === selectedID ? composer : null;
+  const draft = activeComposer?.text ?? '';
+  const replyTo = activeComposer?.replyToId
+    ? messagesById.get(activeComposer.replyToId)
+    : undefined;
   const friendUnavailable =
     !isLoading &&
     friendIDFromURL !== null &&
@@ -870,9 +886,24 @@ export default function Chat() {
     []
   );
 
+  // Reset only the direct-chat UI when the resolved selection changes.
+  const [previousID, setPreviousID] = useState(selectedID);
+  if (previousID !== selectedID) {
+    setPreviousID(selectedID);
+    setComposer(null);
+    setReachedStart(false);
+    setLoadingEarlier(false);
+  }
+
   useEffect(() => {
-    selectedConversationIDRef.current = selectedConversation?.id ?? null;
-  }, [selectedConversation?.id]);
+    selectedConversationIDRef.current = selectedID ?? null;
+    pendingJump.current = null;
+    const history = historyRequest.current;
+    return () => {
+      // Ignore outstanding requests even if we switch away and back to the same chat.
+      history.version += 1;
+    };
+  }, [selectedID]);
 
   useEffect(() => {
     conversationsRef.current = conversations;
@@ -1219,13 +1250,80 @@ export default function Chat() {
   }, [accountKeys, navigate, rememberContacts, user]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (!isLoadingMessages) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [selectedID, lastMessageId, isLoadingMessages]);
+
+  useEffect(() => {
+    if (pendingJump.current) {
+      jumpToMessage(pendingJump.current);
+      pendingJump.current = null;
+    }
   }, [messages]);
+
+  async function loadEarlier(targetId: string) {
+    if (!selectedConversation || !user || !accountKeys || !firstSequence || loadingEarlier) return;
+    const keys = getActivePrivateKeys();
+    if (!keys) {
+      void navigate('/login', { replace: true });
+      return;
+    }
+    const conversation = selectedConversation;
+    const viewer = user;
+    const ownKeys = accountKeys;
+    const history = historyRequest.current;
+    const request = ++history.version;
+    setLoadingEarlier(true);
+    setError(null);
+    try {
+      // Page normally. No reply ID or quoted text goes into the HTTP request.
+      const page = await apiRequest<{ messages: ChatMessage[] }>(
+        `/api/chats/${encodeURIComponent(conversation.id)}/messages?before=${firstSequence}`,
+        { method: 'GET' }
+      );
+      if (request !== history.version) return;
+      const older = await Promise.all(
+        page.messages.map((item) =>
+          renderMessage(
+            item,
+            conversation,
+            viewer,
+            ownKeys,
+            keys.x25519PrivateKey,
+            keyCache.current,
+            objectUrlsRef.current
+          )
+        )
+      );
+      if (
+        request !== history.version ||
+        selectedConversationIDRef.current !== conversation.id
+      ) {
+        return;
+      }
+      if (older.length < MESSAGE_PAGE_SIZE) setReachedStart(true);
+      if (older.some((item) => item.id === targetId && !item.unavailable)) {
+        pendingJump.current = targetId;
+      }
+      setMessages((current) => mergeMessages(current, older));
+    } catch (err) {
+      if (request !== history.version) return;
+      if (err instanceof ApiError && err.status === 401) {
+        clearActivePrivateKeys();
+        void navigate('/login', { replace: true });
+        return;
+      }
+      setError('Could not load earlier messages. Please try again.');
+    } finally {
+      if (request === history.version) setLoadingEarlier(false);
+    }
+  }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
+    if (isSending || !text || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
       return;
     }
     const sourceConversationID = selectedConversation.id;
@@ -1252,7 +1350,8 @@ export default function Chat() {
         crypto.randomUUID(),
         user.id,
         chatKey,
-        privateKeys.ed25519PrivateKey
+        privateKeys.ed25519PrivateKey,
+        replyTo?.id
       );
       const saved = await apiRequest<ChatMessage>(
         `/api/chats/${encodeURIComponent(selectedConversation.id)}/messages`,
@@ -1268,7 +1367,7 @@ export default function Chat() {
           },
         }
       );
-      const decrypted = await decryptTextMessage(
+      const decrypted = await decryptTextContent(
         saved as EncryptedTextMessage,
         selectedConversation.id,
         chatKey,
@@ -1279,12 +1378,12 @@ export default function Chat() {
         chat_id: sourceConversationID,
         sender_id: saved.sender_id,
         kind: 'text',
-        text: decrypted,
+        ...decrypted,
         client_timestamp: saved.client_timestamp,
         server_seq: saved.server_seq,
       };
       if (selectedConversationIDRef.current === sourceConversationID) {
-        setDraft('');
+        setComposer((current) => (current === activeComposer ? null : current));
       }
       applySentMessage(sourceConversationID, saved, rendered);
     } catch (sendError) {
@@ -1594,7 +1693,7 @@ export default function Chat() {
   async function handleImageSelected(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
-    if (!file || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
+    if (isSending || !file || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
       return;
     }
     // console.log(file.type);
@@ -1666,6 +1765,7 @@ export default function Chat() {
         blobUrl,
         mimeType: file.type,
         fileNonce,
+        ...(replyTo && { replyToId: replyTo.id }),
         chatKey,
         signingPrivateKey: privateKeys.ed25519PrivateKey,
       });
@@ -1695,6 +1795,11 @@ export default function Chat() {
         objectUrlsRef.current
       );
       applySentMessage(sourceConversationID, saved, rendered);
+      if (replyTo) {
+        setComposer((current) =>
+          current === activeComposer ? { chatId: sourceConversationID, text: draft } : current
+        );
+      }
     } catch (uploadErr) {
       if (uploadErr instanceof ApiError && uploadErr.status === 401) {
         clearActivePrivateKeys();
@@ -1710,6 +1815,12 @@ export default function Chat() {
   }
 
   function handleMessageKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape' && replyTo) {
+      event.preventDefault();
+      setComposer({ chatId: replyTo.chat_id, text: draft });
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       event.currentTarget.form?.requestSubmit();
@@ -2006,6 +2117,8 @@ export default function Chat() {
                       >
                         {visibleMessages.map((message, index) => {
                           const isOutgoing = message.sender_id === user?.id;
+                          const reference = message.replyToId;
+                          const original = reference ? messagesById.get(reference) : undefined;
                           const previous = visibleMessages[index - 1];
                           const startsNewDay =
                             previous !== undefined &&
@@ -2051,32 +2164,40 @@ export default function Chat() {
                                     {selectedConversation.peer_username.slice(0, 1).toUpperCase()}
                                   </span>
                                 )}
-                                <div
-                                  className={`max-w-[85%] sm:max-w-[70%] ${
-                                    isOutgoing ? 'text-right' : ''
-                                  }`}
-                                >
-                                  {message.kind === 'image' && message.imageUrl ? (
-                                    <div
-                                      className={`overflow-hidden rounded-2xl p-1.5 ${bubbleStyle}`}
-                                    >
-                                      <img
-                                        src={message.imageUrl}
-                                        alt={message.imageAlt ?? 'Encrypted image'}
-                                        className="max-h-80 w-auto rounded-xl object-contain"
-                                      />
-                                    </div>
-                                  ) : (
-                                    <p
-                                      className={`rounded-2xl px-4 py-2.5 text-left text-sm leading-6 ${bubbleStyle}`}
-                                    >
-                                      {message.text}
-                                    </p>
-                                  )}
-                                  <time className="mt-1 block px-1 text-[9px] text-muted">
-                                    {formatMessageTime(message.client_timestamp)}
-                                  </time>
-                                </div>
+                                <MessageBubble
+                                  message={message}
+                                  photo={
+                                    message.kind === 'image' && message.imageUrl
+                                      ? <ChatPhoto src={message.imageUrl} bubbleStyle="" />
+                                      : undefined
+                                  }
+                                  original={original}
+                                  outgoing={isOutgoing}
+                                  author={
+                                    original?.sender_id === user?.id
+                                      ? 'You'
+                                      : selectedConversation.peer_username
+                                  }
+                                  bubbleStyle={bubbleStyle}
+                                  onReply={
+                                    canSendToSelected && !isSending && !message.unavailable
+                                      ? () => {
+                                          setComposer({
+                                            chatId: message.chat_id,
+                                            text: draft,
+                                            replyToId: message.id,
+                                          });
+                                          composerRef.current?.focus({ preventScroll: true });
+                                        }
+                                      : undefined
+                                  }
+                                  onLoadEarlier={
+                                    reference && !original && !reachedStart && (firstSequence ?? 0) > 1
+                                      ? () => void loadEarlier(reference)
+                                      : undefined
+                                  }
+                                  loadingEarlier={loadingEarlier}
+                                />
                               </div>
                             </li>
                           );
@@ -2098,6 +2219,35 @@ export default function Chat() {
                     </div>
                   )}
                   <form onSubmit={(event) => void sendMessage(event)}>
+                    {replyTo && !replyTo.unavailable && (
+                      <div className="mx-auto mb-2 flex max-w-3xl items-center gap-2"
+                        role="group"
+                        aria-label="Reply preview"
+                      >
+                        <Quote
+                          original={replyTo}
+                          author={
+                            replyTo.sender_id === user?.id
+                              ? 'yourself'
+                              : selectedConversation.peer_username
+                          }
+                          composing
+                        />
+                        <button
+                          type="button"
+                          className="flex size-9 shrink-0 items-center justify-center rounded-full text-xl text-muted hover:bg-field hover:text-fg"
+                          aria-label="Cancel reply"
+                          title="Cancel reply"
+                          disabled={isSending}
+                          onClick={() => {
+                            setComposer({ chatId: replyTo.chat_id, text: draft });
+                            composerRef.current?.focus({ preventScroll: true });
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -2122,12 +2272,19 @@ export default function Chat() {
                         <PaperclipIcon />
                       </button>
                       <textarea
+                        ref={composerRef}
                         className="min-h-9 flex-1 resize-none bg-transparent px-1 py-2 text-xs text-fg outline-none placeholder:text-muted"
                         aria-label="Message"
                         placeholder={interactionNotice ?? 'Write a message…'}
                         rows={1}
                         value={draft}
-                        onChange={(event) => setDraft(event.currentTarget.value)}
+                        onChange={(event) =>
+                          setComposer({
+                            ...activeComposer,
+                            chatId: selectedConversation.id,
+                            text: event.currentTarget.value,
+                          })
+                        }
                         onKeyDown={handleMessageKeyDown}
                         disabled={isSending || !canSendToSelected}
                       />
@@ -2164,7 +2321,7 @@ export default function Chat() {
               </>
             ) : selectedGroup && user && accountKeys ? (
               <GroupConversationPanel
-                key={selectedGroup.id}
+                key={`${selectedGroup.id}:${user.id}:${selectedGroup.joined_epoch}`}
                 group={selectedGroup}
                 viewer={{
                   id: user.id,
@@ -2266,14 +2423,6 @@ export default function Chat() {
       )}
     </main>
   );
-}
-
-function formatMessageTime(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return 'Time unavailable';
-  }
-  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
 function formatConversationTime(value: string): string {
@@ -2390,23 +2539,6 @@ function PlusIcon() {
       aria-hidden="true"
     >
       <path d="M12 5v14M5 12h14" />
-    </svg>
-  );
-}
-
-function PaperclipIcon() {
-  return (
-    <svg
-      className="size-[18px]"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="m8 12.5 6.2-6.2a3.2 3.2 0 0 1 4.5 4.5l-8.5 8.5a5 5 0 0 1-7.1-7.1l8.4-8.4" />
     </svg>
   );
 }

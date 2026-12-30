@@ -1,18 +1,24 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { useNavigate, useLocation } from 'react-router';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { NavLink, useNavigate } from 'react-router';
 import { ApiError, apiRequest } from '../lib/api';
 import { clearActivePrivateKeys } from '../lib/crypto-session';
 
 interface SidebarProps {
-  currentUser?: {
-    username: string;
-  } | null;
+  currentUser?: { username: string } | null;
+  /** Use inside a flex-col lg:flex-row layout to show a bottom bar on phones. */
+  responsive?: boolean;
 }
 
-type SidebarIconName = 'chats' | 'friends' | 'settings' | 'shield' | 'more';
+const navigation = [
+  { label: 'Chats', path: '/chats', icon: 'chats' },
+  { label: 'Friends', path: '/friends', icon: 'friends' },
+  { label: 'Settings', path: '/account', icon: 'settings' },
+] as const;
+
+type SidebarIconName = (typeof navigation)[number]['icon'] | 'shield' | 'more';
 
 function SidebarIcon({ name }: { name: SidebarIconName }) {
-  const paths: Record<SidebarIconName, React.ReactNode> = {
+  const paths: Record<SidebarIconName, ReactNode> = {
     chats: <path d="M20 11.5a8 8 0 0 1-8 8H4l1.6-4A8 8 0 1 1 20 11.5Z" />,
     friends: (
       <>
@@ -57,51 +63,84 @@ function SidebarIcon({ name }: { name: SidebarIconName }) {
   );
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ currentUser }) => {
+function NavigationLinks({ mobile = false }: { mobile?: boolean }) {
+  const base = mobile
+    ? 'flex min-h-16 flex-col items-center justify-center gap-1 text-[11px] font-medium'
+    : 'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition';
+  const active = mobile ? 'text-accent' : 'bg-accent-soft text-accent';
+
+  return (
+    <nav
+      aria-label="Main"
+      className={
+        mobile
+          ? 'order-last grid w-full shrink-0 grid-cols-3 border-t border-line bg-field pb-[env(safe-area-inset-bottom)] lg:hidden'
+          : 'space-y-1'
+      }
+    >
+      {navigation.map(({ label, path, icon }) => (
+        <NavLink
+          key={path}
+          to={path}
+          className={({ isActive }) =>
+            `${base} ${isActive ? active : 'text-muted hover:bg-field hover:text-fg'}`
+          }
+        >
+          <SidebarIcon name={icon} />
+          {label}
+        </NavLink>
+      ))}
+    </nav>
+  );
+}
+
+export function Sidebar({ currentUser, responsive = false }: SidebarProps) {
   const navigate = useNavigate();
-  const location = useLocation();
   const [showMenu, setShowMenu] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const isActive = (path: string) => location.pathname === path;
-
-  // Extract initials for the avatar (fallback to 'JL')
   const username = currentUser?.username || 'Jamie Lewis';
   const initials = username.substring(0, 2).toUpperCase();
 
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
+    if (!showMenu) return;
+    function handleClickOutside(event: PointerEvent) {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setShowMenu(false);
       }
     }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setShowMenu(false);
+    }
+    document.addEventListener('pointerdown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('pointerdown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [showMenu]);
 
   async function handleLogout() {
     setIsLoggingOut(true);
     setLogoutError(null);
     try {
       await apiRequest('/api/auth/logout');
-      clearActivePrivateKeys();
-      void navigate('/login');
-    } catch (logoutError) {
-      // A 401 means the session is already gone, which is what logout wants.
-      if (logoutError instanceof ApiError && logoutError.status === 401) {
-        clearActivePrivateKeys();
-        void navigate('/login');
+    } catch (error) {
+      // A 401 means the session is already gone.
+      if (!(error instanceof ApiError && error.status === 401)) {
+        setIsLoggingOut(false);
+        setShowMenu(false);
+        setLogoutError('Could not log out. Please check your connection and try again.');
         return;
       }
-      setIsLoggingOut(false);
-      setShowMenu(false);
-      setLogoutError('Could not log out. Please check your connection and try again.');
     }
+    clearActivePrivateKeys();
+    void navigate('/login');
   }
 
-  return (
+  const desktop = (
     <aside className="chat-sidebar flex h-full w-[216px] shrink-0 flex-col justify-between border-r border-line p-[18px]">
       <div>
         <div className="flex items-center gap-2.5">
@@ -115,52 +154,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentUser }) => {
           <p className="px-2.5 pb-1 text-[9px] font-medium uppercase tracking-[0.14em] text-muted">
             Your space
           </p>
-          {(
-            [
-              { label: 'Chats', path: '/chats', icon: 'chats' },
-              { label: 'Friends', path: '/friends', icon: 'friends' },
-              { label: 'Settings', path: '/account', icon: 'settings' },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.path}
-              type="button"
-              onClick={() => void navigate(item.path)}
-              aria-current={isActive(item.path) ? 'page' : undefined}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition ${
-                isActive(item.path)
-                  ? 'bg-accent-soft text-accent'
-                  : 'text-muted hover:bg-field hover:text-fg'
-              }`}
-            >
-              <SidebarIcon name={item.icon} />
-              {item.label}
-            </button>
-          ))}
+          <NavigationLinks />
         </div>
       </div>
 
-      <div ref={menuRef}>
+      <div>
         {logoutError && (
           <p className="mb-3 text-xs text-danger" role="alert">
             {logoutError}
           </p>
         )}
-        {/* Popup Menu */}
-        {showMenu && (
-          <div className="absolute bottom-full left-0 z-50 mb-2 w-full rounded-lg border border-line bg-card py-1 shadow-card">
-            <button
-              onClick={() => {
-                void handleLogout();
-              }}
-              disabled={isLoggingOut}
-              className="flex w-full items-center px-4 py-2 text-xs font-medium text-danger transition hover:bg-field disabled:opacity-50"
-            >
-              {isLoggingOut ? 'Logging out...' : 'Log out'}
-            </button>
-          </div>
-        )}
-
         <div className="mb-4 rounded-lg border border-line/80 bg-field/60 p-3">
           <div className="flex items-center gap-2 text-accent">
             <SidebarIcon name="shield" />
@@ -171,7 +174,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentUser }) => {
           </p>
         </div>
 
-        <div className="relative -mx-[18px] border-t border-line px-[18px] pt-3">
+        <div ref={menuRef} className="relative -mx-[18px] border-t border-line px-[18px] pt-3">
+          {showMenu && (
+            <div className="absolute bottom-full left-[18px] right-[18px] z-50 mb-2 rounded-lg border border-line bg-card py-1 shadow-card">
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                disabled={isLoggingOut}
+                className="flex w-full items-center px-4 py-2 text-xs font-medium text-danger transition hover:bg-field disabled:opacity-50"
+              >
+                {isLoggingOut ? 'Logging out...' : 'Log out'}
+              </button>
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3 overflow-hidden">
               <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-bold text-accent">
@@ -183,9 +198,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentUser }) => {
               </div>
             </div>
             <button
+              type="button"
               onClick={() => setShowMenu((prev) => !prev)}
               className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-field hover:text-fg"
               aria-label="Account options"
+              aria-expanded={showMenu}
             >
               <SidebarIcon name="more" />
             </button>
@@ -194,4 +211,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentUser }) => {
       </div>
     </aside>
   );
-};
+
+  if (!responsive) return desktop;
+
+  return (
+    <>
+      <div className="hidden lg:contents">{desktop}</div>
+      <NavigationLinks mobile />
+    </>
+  );
+}
