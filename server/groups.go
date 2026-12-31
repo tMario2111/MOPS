@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -755,6 +759,10 @@ func (h *groupsHandler) listMessages(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if raw, present := c.GetQuery("image"); present {
+		h.downloadGroupImage(c, chatID, userID, raw)
+		return
+	}
 	results, ok := fetchMessagePage(c, h.db, chatID, member.JoinedEpoch)
 	if !ok {
 		return
@@ -769,7 +777,7 @@ func (h *groupsHandler) sendMessage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	input, messageID, clientTimestamp, ok := readEncryptedMessage(c)
+	input, messageID, clientTimestamp, image, ok := readGroupMessage(c)
 	if !ok {
 		return
 	}
@@ -803,6 +811,14 @@ func (h *groupsHandler) sendMessage(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if input.Type == "image" {
+		// The message row isn't visible until commit. Keep the existing
+		// attachment directory and use this message UUID as the blob ID.
+		if err := writeGroupImage(newChatsHandler(h.db), chatID, messageID, image); err != nil {
+			respondError(c, http.StatusInternalServerError, "could not store encrypted group image")
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		respondError(c, http.StatusInternalServerError, "could not send message")
 		return
@@ -810,6 +826,172 @@ func (h *groupsHandler) sendMessage(c *gin.Context) {
 	response := messageResponse(*message)
 	h.hub.publish(realtimeMessageEvent{Type: "message", ChatID: chatID.String(), Message: response}, recipients...)
 	c.JSON(http.StatusCreated, response)
+}
+
+// A 5 MiB file plus the XChaCha20-Poly1305 tag, encoded in standard padded
+// base64 for JSON. Only the image send path gets the larger request limit.
+const (
+	groupImageTagBytes = 16
+	maxGroupImageBytes = maxImagePlaintextBytes + groupImageTagBytes
+	maxGroupImageBody  = 4*((maxGroupImageBytes+2)/3) + 256*1024
+)
+
+type groupImageUpload struct {
+	encryptedMessageInput
+	EncryptedImage []byte `json:"encrypted_image"`
+}
+
+// Text keeps the existing 256 KiB decoder. The explicit upload flag also
+// prevents a metadata-only image from being inserted without its attachment.
+func readGroupMessage(c *gin.Context) (encryptedMessageInput, uuid.UUID, time.Time, []byte, bool) {
+	if c.Query("image") != "1" {
+		input, id, timestamp, ok := readEncryptedMessage(c)
+		if ok && input.Type != "text" {
+			respondError(c, http.StatusBadRequest, "group image data required")
+			ok = false
+		}
+		return input, id, timestamp, nil, ok
+	}
+
+	var upload groupImageUpload
+	fail := func(status int, reason string) (encryptedMessageInput, uuid.UUID, time.Time, []byte, bool) {
+		respondError(c, status, reason)
+		return encryptedMessageInput{}, uuid.Nil, time.Time{}, nil, false
+	}
+	if c.Request.ContentLength > maxGroupImageBody {
+		return fail(http.StatusRequestEntityTooLarge, "image request too large")
+	}
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxGroupImageBody)
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(&upload)
+	if err == nil {
+		var extra json.RawMessage
+		if trailing := decoder.Decode(&extra); trailing != io.EOF {
+			err = trailing
+			if err == nil {
+				err = errors.New("unexpected trailing data")
+			}
+		}
+	}
+	if err != nil {
+		var sizeError *http.MaxBytesError
+		if errors.As(err, &sizeError) {
+			return fail(http.StatusRequestEntityTooLarge, "image request too large")
+		}
+		return fail(http.StatusBadRequest, "invalid image request")
+	}
+	input := upload.encryptedMessageInput
+	if input.Type != "image" || len(upload.EncryptedImage) <= groupImageTagBytes {
+		return fail(http.StatusBadRequest, "encrypted image required")
+	}
+	if len(upload.EncryptedImage) > maxGroupImageBytes {
+		return fail(http.StatusRequestEntityTooLarge, "encrypted image too large")
+	}
+	id, err := uuid.Parse(input.ID)
+	if err != nil || id == uuid.Nil || id.String() != input.ID {
+		return fail(http.StatusBadRequest, "invalid image message id")
+	}
+	timestamp, err := time.Parse(time.RFC3339Nano, input.ClientTimestamp)
+	if err != nil {
+		return fail(http.StatusBadRequest, "invalid client timestamp")
+	}
+	if err := validateEncryptedMessage(input); err != nil {
+		return fail(http.StatusBadRequest, err.Error())
+	}
+	return input, id, timestamp, upload.EncryptedImage, true
+}
+
+// Use the same private <chat UUID>/<blob UUID>.bin layout as direct
+// attachments. A group message's own ID is its blob ID. The caller inserts
+// the message first, then writes here before committing the transaction.
+// Never overwrite a pre-existing file, even if a client reuses a UUID.
+func writeGroupImage(store *chatsHandler, chatID, messageID uuid.UUID, image []byte) error {
+	if len(image) <= groupImageTagBytes || len(image) > maxGroupImageBytes {
+		return errors.New("invalid encrypted image size")
+	}
+	path, ok := store.encryptedBlobPath(chatID, messageID.String())
+	if !ok {
+		return errors.New("invalid group attachment path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(image)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(path)
+		if writeErr != nil {
+			return writeErr
+		}
+		return closeErr
+	}
+	return nil
+}
+
+// GET /api/groups/:id/messages?image=<message UUID>
+// The caller already checked membership. Recheck it against the actual
+// message so leaving and rejoining cannot expose earlier attachments.
+const groupImageQuery = `
+	SELECT m.id
+	FROM messages AS m
+	JOIN chats AS g ON g.id = m.chat_id AND g.type = 'group'
+	JOIN chat_members AS mine ON mine.chat_id = m.chat_id
+	WHERE m.chat_id = ? AND m.id = ? AND m.type = 'image'
+	  AND mine.user_id = ? AND mine.left_at IS NULL
+	  AND m.epoch BETWEEN mine.joined_epoch AND g.current_epoch
+`
+
+func (h *groupsHandler) downloadGroupImage(c *gin.Context, chatID, userID uuid.UUID, raw string) {
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	messageID, err := uuid.Parse(raw)
+	if err != nil || messageID == uuid.Nil {
+		respondError(c, http.StatusBadRequest, "invalid image message id")
+		return
+	}
+	var row struct {
+		ID uuid.UUID `bun:"id"`
+	}
+	err = h.db.NewRaw(groupImageQuery, chatID, messageID, userID).Scan(c.Request.Context(), &row)
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(c, http.StatusNotFound, "attachment not found")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not verify group image access")
+		return
+	}
+	serveGroupImage(c, newChatsHandler(h.db), chatID, row.ID)
+}
+
+func serveGroupImage(c *gin.Context, store *chatsHandler, chatID, messageID uuid.UUID) {
+	path, valid := store.encryptedBlobPath(chatID, messageID.String())
+	if !valid {
+		respondError(c, http.StatusNotFound, "attachment not found")
+		return
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		respondError(c, http.StatusNotFound, "attachment not found")
+		return
+	}
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "could not open encrypted image")
+		return
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= groupImageTagBytes || info.Size() > maxGroupImageBytes {
+		respondError(c, http.StatusInternalServerError, "invalid encrypted image file")
+		return
+	}
+	c.Header("Content-Type", "application/octet-stream")
+	http.ServeContent(c.Writer, c.Request, info.Name(), info.ModTime(), file)
 }
 
 // listGroupConversations returns the viewer's groups for GET /api/chats. The
@@ -978,10 +1160,10 @@ func parseGroupInvitees(raw []string, actorID uuid.UUID) ([]uuid.UUID, error) {
 	for _, value := range raw {
 		id, err := uuid.Parse(value)
 		if err != nil || id == uuid.Nil || id == actorID {
-			return nil, errors.New("invalid group member")
+			return nil, errors.New("invalid member id")
 		}
 		if seen[id] {
-			return nil, errors.New("duplicate group member")
+			return nil, errors.New("duplicate member id")
 		}
 		seen[id] = true
 		ids = append(ids, id)

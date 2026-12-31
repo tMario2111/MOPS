@@ -35,6 +35,7 @@ export interface encryptedImagePayload {
 }
 
 export interface DecryptedImageMetadata {
+  replyToId?: string;
   blobUrl: string;
   mimeType: string;
   fileNonce: string;
@@ -164,6 +165,43 @@ function signatureData(message: SignableMessage, chatId: string): Uint8Array {
   );
 }
 
+export interface TextContent {
+  text: string;
+  replyToId?: string;
+}
+
+function replyId(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  ) {
+    throw new MessageCryptoError('Invalid repply reference');
+  }
+  return value.toLowerCase();
+}
+
+function encodeTextContent(text: string, replyToId?: string): Uint8Array {
+  const encoder = new TextEncoder();
+  if (replyToId === undefined) return encoder.encode(text);
+  const bytes = encoder.encode(replyId(replyToId) + text);
+  const framed = new Uint8Array(2 + bytes.length);
+  framed.set([0xff, 1]);
+  framed.set(bytes, 2);
+  return framed;
+}
+
+function decodeTextContent(bytes: Uint8Array): TextContent {
+  if (bytes[0] !== 0xff) return { text: new TextDecoder().decode(bytes) };
+  if (bytes[1] !== 1 || bytes.length <= 38) {
+    throw new MessageCryptoError('Invalid text reply');
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  return {
+    replyToId: replyId(decoder.decode(bytes.subarray(2, 38))),
+    text: decoder.decode(bytes.subarray(38)),
+  };
+}
+
 export async function encryptTextMessage(
   text: string,
   chatId: string,
@@ -171,7 +209,8 @@ export async function encryptTextMessage(
   messageId: string,
   senderId: string,
   chatKey: Uint8Array,
-  signingPrivateKey: Uint8Array
+  signingPrivateKey: Uint8Array,
+  replyToId?: string
 ): Promise<EncryptedTextMessage> {
   await sodium.ready;
   if (text.trim() === '' || chatKey.length !== CHAT_KEY_BYTES) {
@@ -195,7 +234,7 @@ export async function encryptTextMessage(
   };
   try {
     const encrypted = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
-      new TextEncoder().encode(text),
+      encodeTextContent(text, replyToId),
       associatedData(chatId, epoch, messageId, senderId),
       null,
       nonce,
@@ -218,6 +257,16 @@ export async function decryptTextMessage(
   chatKey: Uint8Array,
   signingPublicKey: string
 ): Promise<string> {
+  const content = await decryptTextContent(message, chatId, chatKey, signingPublicKey);
+  return content.text;
+}
+
+export async function decryptTextContent(
+  message: EncryptedTextMessage,
+  chatId: string,
+  chatKey: Uint8Array,
+  signingPublicKey: string
+): Promise<TextContent> {
   await sodium.ready;
   if (message.type !== 'text' || chatKey.length !== CHAT_KEY_BYTES) {
     throw new MessageCryptoError('Message or conversation key is invalid.');
@@ -250,7 +299,7 @@ export async function decryptTextMessage(
       nonce,
       key
     );
-    return new TextDecoder().decode(plaintext);
+    return decodeTextContent(plaintext);
   } catch {
     throw new MessageCryptoError('Message decryption failed.');
   } finally {
@@ -342,6 +391,7 @@ export async function createSignedImageMessage(params: {
   fileNonce: string;
   chatKey: Uint8Array;
   signingPrivateKey: Uint8Array;
+  replyToId?: string;
   clientTimestamp?: string;
 }): Promise<EncryptedImageMessage> {
   await sodium.ready;
@@ -392,6 +442,7 @@ export async function createSignedImageMessage(params: {
         blob_url: blobUrl,
         mime_type: mimeType,
         file_nonce: fileNonce,
+        ...(params.replyToId === undefined ? {} : { reply_to: replyId(params.replyToId) }),
       })
     );
     const encryptedMetadata = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
@@ -445,6 +496,7 @@ export async function decryptImageMetadata(
       blob_url?: unknown;
       mime_type?: unknown;
       file_nonce?: unknown;
+      reply_to?: unknown;
     };
     if (
       typeof parsed.blob_url !== 'string' ||
@@ -458,6 +510,7 @@ export async function decryptImageMetadata(
       blobUrl: parsed.blob_url,
       mimeType: parsed.mime_type,
       fileNonce: parsed.file_nonce,
+      ...(parsed.reply_to === undefined ? {} : { replyToId: replyId(parsed.reply_to) }),
     };
   } catch (err) {
     if (err instanceof MessageCryptoError) {

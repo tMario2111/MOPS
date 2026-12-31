@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../lib/api';
@@ -45,9 +46,10 @@ vi.mock('~/components/user-search', async () => {
   };
 });
 
-vi.mock('react-router', () => ({
-  useNavigate: () => mocks.navigate,
-}));
+vi.mock('react-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-router')>();
+  return { ...actual, useNavigate: () => mocks.navigate };
+});
 
 const friends = [
   {
@@ -105,7 +107,11 @@ describe('Friends', () => {
   }
 
   async function mountFriends() {
-    container = render(<Friends />).container;
+    container = render(
+      <MemoryRouter initialEntries={['/friends']}>
+        <Friends />
+      </MemoryRouter>
+    ).container;
     await settle();
     return container;
   }
@@ -125,6 +131,15 @@ describe('Friends', () => {
 
     setInputValue(search, 'not-a-friend');
     expect(root.textContent).toContain('No friends match your search.');
+  });
+
+  it('links each friend to their own chat', async () => {
+    const root = await mountFriends();
+
+    for (const friend of friends) {
+      const link = root.querySelector(`a[aria-label="Message @${friend.username}"]`);
+      expect(link?.getAttribute('href')).toBe(`/chats?friend=${friend.id}`);
+    }
   });
 
   it('removes a friend after confirmation and preserves the conversation history', async () => {
@@ -208,10 +223,7 @@ describe('Friends', () => {
 
     click(button('Cancel'));
     expect(root.querySelector('[role="dialog"]')).toBeNull();
-    expect(mocks.apiRequest).not.toHaveBeenCalledWith(
-      '/api/users/friend-1/block',
-      expect.anything()
-    );
+    expect(mocks.apiRequest).not.toHaveBeenCalledWith('/api/users/friend-1/block');
 
     click(button('Block @maya_chen'));
     mocks.apiRequest.mockResolvedValueOnce(undefined);
@@ -229,10 +241,7 @@ describe('Friends', () => {
     click(button('Block search_user'));
 
     expect(root.querySelector('[role="dialog"]')?.textContent).toContain('Block @search_user?');
-    expect(mocks.apiRequest).not.toHaveBeenCalledWith(
-      '/api/users/search-user/block',
-      expect.anything()
-    );
+    expect(mocks.apiRequest).not.toHaveBeenCalledWith('/api/users/search-user/block');
   });
 
   it('does not duplicate a user already in the blocked list', async () => {
