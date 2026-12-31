@@ -9,10 +9,7 @@ import {
   type TextContent,
 } from './message-crypto';
 
-import {
-  checkGroupImageMetadata,
-  type GroupPhoto,
-} from './group-images';
+import { checkGroupImageMetadata, type GroupPhoto } from './group-images';
 
 export type GroupRole = 'admin' | 'member';
 
@@ -138,7 +135,9 @@ export function canReadGroupEpoch(
   const own = group.members.find((member) => member.id === viewer.id);
   if (!own) return false;
   const first = Math.max(1, group.joined_epoch ?? own.joined_epoch, own.joined_epoch);
-  return Number.isSafeInteger(epoch) && epoch >= first && epoch <= (group.current_epoch ?? Infinity);
+  return (
+    Number.isSafeInteger(epoch) && epoch >= first && epoch <= (group.current_epoch ?? Infinity)
+  );
 }
 
 /** The thread needs both the verified text and the optional encrypted reply reference. */

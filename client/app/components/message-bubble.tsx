@@ -122,7 +122,9 @@ export function MessageBubble({
                   onClick={loadable || undefined}
                 >
                   {loadable
-                    ? loadingEarlier ? 'Loading earlier messages…' : 'Load earlier messages to see quote'
+                    ? loadingEarlier
+                      ? 'Loading earlier messages…'
+                      : 'Load earlier messages to see quote'
                     : 'Original message unavailable'}
                 </button>
               )}
@@ -146,8 +148,17 @@ export function MessageBubble({
           onClick={onReply}
           className="mb-4 flex size-10 shrink-0 items-center justify-center rounded-full text-muted transition hover:bg-field hover:text-accent focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent [@media(hover:hover)]:opacity-0 group-hover/reply:opacity-100 group-focus-within/reply:opacity-100"
         >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-            strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
             <path d="M10 5 3 12l7 7v-4c5.5 0 8.5 1 11 4-1-6-4-10-11-10V5Z" />
           </svg>
         </button>

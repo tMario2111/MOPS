@@ -148,40 +148,45 @@ export function GroupConversationPanel({
       if (!key) continue;
       const signature = row.photo.message.signature;
       photoQueue.current?.add(
-        groupID, row.photo, key,
+        groupID,
+        row.photo,
+        key,
         (result) => setPhotos((current) => new Map(current).set(signature, result)),
         () => context.current.onUnauthorized()
       );
     }
   }, [groupID, keyCache, messages]);
 
-  const render = useCallback(async (
-    message: GroupMessage,
-    privateKey: Uint8Array
-  ): Promise<RenderedGroupMessage | null> => {
-    const { group: room, viewer: reader } = context.current;
-    if (!canReadGroupEpoch(room, reader, message.epoch)) return null;
-    const base = {
-      id: message.id,
-      chat_id: room.id,
-      epoch: message.epoch,
-      kind: message.type,
-      sender_id: message.sender_id,
-      client_timestamp: message.client_timestamp,
-      server_seq: message.server_seq,
-    };
-    try {
-      const content = await decryptGroupContent(message, room, reader, privateKey, keyCache);
-      return { ...base, ...content };
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 401) throw cause;
-      return {
-        ...base,
-        text: message.type === 'image' ? 'Unable to verify or decrypt this image' : UNREADABLE_MESSAGE,
-        unavailable: true,
+  const render = useCallback(
+    async (message: GroupMessage, privateKey: Uint8Array): Promise<RenderedGroupMessage | null> => {
+      const { group: room, viewer: reader } = context.current;
+      if (!canReadGroupEpoch(room, reader, message.epoch)) return null;
+      const base = {
+        id: message.id,
+        chat_id: room.id,
+        epoch: message.epoch,
+        kind: message.type,
+        sender_id: message.sender_id,
+        client_timestamp: message.client_timestamp,
+        server_seq: message.server_seq,
       };
-    }
-  }, [keyCache]);
+      try {
+        const content = await decryptGroupContent(message, room, reader, privateKey, keyCache);
+        return { ...base, ...content };
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.status === 401) throw cause;
+        return {
+          ...base,
+          text:
+            message.type === 'image'
+              ? 'Unable to verify or decrypt this image'
+              : UNREADABLE_MESSAGE,
+          unavailable: true,
+        };
+      }
+    },
+    [keyCache]
+  );
 
   // Loads the latest page, then anything newer than what is already shown.
   useEffect(() => {
@@ -214,7 +219,9 @@ export function GroupConversationPanel({
           }
           const next = response.messages.at(-1)?.server_seq;
           hasMore =
-            cursor !== null && next !== undefined && next > cursor &&
+            cursor !== null &&
+            next !== undefined &&
+            next > cursor &&
             response.messages.length === MESSAGE_PAGE_SIZE;
           cursor = next ?? cursor;
         }
@@ -328,18 +335,33 @@ export function GroupConversationPanel({
       const messageId = crypto.randomUUID();
       const { envelope: encrypted, encoded } = file
         ? await encryptGroupPhoto(
-            file, target.id, target.current_epoch, messageId, viewer.id,
-            key, privateKeys.ed25519PrivateKey, replyTo?.id
+            file,
+            target.id,
+            target.current_epoch,
+            messageId,
+            viewer.id,
+            key,
+            privateKeys.ed25519PrivateKey,
+            replyTo?.id
           )
         : {
             envelope: await encryptTextMessage(
-              text, target.id, target.current_epoch, messageId, viewer.id,
-              key, privateKeys.ed25519PrivateKey, replyTo?.id
+              text,
+              target.id,
+              target.current_epoch,
+              messageId,
+              viewer.id,
+              key,
+              privateKeys.ed25519PrivateKey,
+              replyTo?.id
             ),
             encoded: undefined,
           };
       if (!mounted.current) return;
-      if (!context.current.enabled || context.current.group.current_epoch !== target.current_epoch) {
+      if (
+        !context.current.enabled ||
+        context.current.group.current_epoch !== target.current_epoch
+      ) {
         setError('The group changed. Review your message and try again.');
         return;
       }
@@ -358,8 +380,10 @@ export function GroupConversationPanel({
       });
       if (!mounted.current) return;
       if (
-        saved.id !== encrypted.id || saved.sender_id !== viewer.id ||
-        saved.epoch !== encrypted.epoch || saved.type !== encrypted.type
+        saved.id !== encrypted.id ||
+        saved.sender_id !== viewer.id ||
+        saved.epoch !== encrypted.epoch ||
+        saved.type !== encrypted.type
       ) {
         throw new Error('Unexpected group message confirmation.');
       }
@@ -455,8 +479,11 @@ export function GroupConversationPanel({
               const reference = message.replyToId;
               const target = reference ? byId.get(reference) : undefined;
               const original =
-                target && !target.unavailable && target.epoch <= message.epoch &&
-                target.chat_id === groupID && target.server_seq < message.server_seq
+                target &&
+                !target.unavailable &&
+                target.epoch <= message.epoch &&
+                target.chat_id === groupID &&
+                target.server_seq < message.server_seq
                   ? target
                   : undefined;
               const canLoad = !target && !reachedStart && (first ?? 0) > 1;
@@ -475,15 +502,22 @@ export function GroupConversationPanel({
                         message.imageUrl ? (
                           <ChatPhoto src={message.imageUrl} bubbleStyle="" />
                         ) : message.photo && !message.unavailable ? (
-                          <span className="block p-4 text-xs" role="status">Loading photo…</span>
+                          <span className="block p-4 text-xs" role="status">
+                            Loading photo…
+                          </span>
                         ) : undefined
                       }
                       original={original}
                       outgoing={isOutgoing}
                       author={original ? quoteAuthor(original) : ''}
-                      bubbleStyle={isOutgoing ? 'bg-[#214e49] text-[#e0f3ed]' : 'bg-[#1d2a36] text-fg'}
+                      bubbleStyle={
+                        isOutgoing ? 'bg-[#214e49] text-[#e0f3ed]' : 'bg-[#1d2a36] text-fg'
+                      }
                       onReply={
-                        enabled && !isSending && !message.unavailable && (!message.photo || message.imageUrl)
+                        enabled &&
+                        !isSending &&
+                        !message.unavailable &&
+                        (!message.photo || message.imageUrl)
                           ? () => {
                               setReplyId(message.id);
                               inputRef.current?.focus({ preventScroll: true });
@@ -575,7 +609,7 @@ export function GroupConversationPanel({
               aria-label="Send message"
               disabled={!draft.trim() || isSending || !enabled}
             >
-              Send
+              <SendIcon />
             </button>
           </div>
           {error && (
@@ -586,5 +620,23 @@ export function GroupConversationPanel({
         </form>
       </footer>
     </>
+  );
+}
+
+function SendIcon() {
+  return (
+    <svg
+      className="size-[18px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m22 2-7 20-4-9-9-4Z" />
+      <path d="M22 2 11 13" />
+    </svg>
   );
 }

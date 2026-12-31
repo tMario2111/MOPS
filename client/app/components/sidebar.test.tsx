@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../lib/api';
@@ -8,8 +9,7 @@ import { Sidebar } from './sidebar';
 
 const mocks = vi.hoisted(() => ({
   apiRequest: vi.fn(),
-  navigate: vi.fn(),
-  pathname: { value: '/friends' },
+  clearActivePrivateKeys: vi.fn(),
 }));
 
 vi.mock('../lib/api', async (importOriginal) => {
@@ -17,9 +17,8 @@ vi.mock('../lib/api', async (importOriginal) => {
   return { ...actual, apiRequest: mocks.apiRequest };
 });
 
-vi.mock('react-router', () => ({
-  useLocation: () => ({ pathname: mocks.pathname.value }),
-  useNavigate: () => mocks.navigate,
+vi.mock('../lib/crypto-session', () => ({
+  clearActivePrivateKeys: mocks.clearActivePrivateKeys,
 }));
 
 describe('Sidebar', () => {
@@ -27,14 +26,29 @@ describe('Sidebar', () => {
 
   beforeEach(() => {
     mocks.apiRequest.mockReset();
-    mocks.navigate.mockReset();
-    mocks.pathname.value = '/friends';
+    mocks.clearActivePrivateKeys.mockReset();
   });
 
   afterEach(() => {
     if (container) cleanup(container);
     container = undefined;
   });
+
+  function mountSidebar(
+    path = '/friends',
+    currentUser: { username: string } | null = { username: 'test_user' },
+    responsive = false
+  ) {
+    container = render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/login" element={<h1>Login</h1>} />
+          <Route path="*" element={<Sidebar currentUser={currentUser} responsive={responsive} />} />
+        </Routes>
+      </MemoryRouter>
+    ).container;
+    return container;
+  }
 
   function button(label: string): HTMLButtonElement {
     const match = [...(container?.querySelectorAll('button') ?? [])].find(
@@ -44,50 +58,86 @@ describe('Sidebar', () => {
     return match;
   }
 
-  it('opens account settings from the Settings entry', () => {
-    container = render(<Sidebar currentUser={{ username: 'test_user' }} />).container;
-    const settings = button('Settings');
-    expect(settings.disabled).toBe(false);
+  function link(label: string): HTMLAnchorElement {
+    const match = [...(container?.querySelectorAll('nav a') ?? [])].find(
+      (item) => item.textContent?.trim() === label
+    );
+    if (!(match instanceof HTMLAnchorElement)) throw new Error(`Missing link: ${label}`);
+    return match;
+  }
+
+  it('opens account settings from the Settings entry', async () => {
+    mountSidebar();
+    expect(link('Friends').getAttribute('aria-current')).toBe('page');
+    const settings = link('Settings');
+    expect(settings.getAttribute('href')).toBe('/account');
 
     click(settings);
-    expect(mocks.navigate).toHaveBeenCalledWith('/account');
+    await settle();
+
+    expect(link('Settings').getAttribute('aria-current')).toBe('page');
+    expect(link('Friends').getAttribute('aria-current')).toBeNull();
   });
 
   it('highlights Settings while on the account page', () => {
-    mocks.pathname.value = '/account';
-    container = render(<Sidebar currentUser={{ username: 'test_user' }} />).container;
-    expect(button('Settings').className).toContain('bg-accent-soft');
-    expect(button('Friends').className).not.toContain('bg-accent-soft');
+    mountSidebar('/account');
+    expect(link('Settings').classList.contains('bg-accent-soft')).toBe(true);
+    expect(link('Friends').classList.contains('bg-accent-soft')).toBe(false);
+  });
+
+  it('shows the same links and active page in both responsive navigation bars', () => {
+    const root = mountSidebar('/chats', null, true);
+    const menus = root.querySelectorAll('nav[aria-label="Main"]');
+    expect(menus).toHaveLength(2);
+
+    for (const menu of menus) {
+      const links = [...menu.querySelectorAll('a')];
+      expect(links.map((item) => item.getAttribute('href'))).toEqual([
+        '/chats',
+        '/friends',
+        '/account',
+      ]);
+      const active = links.filter((item) => item.getAttribute('aria-current') === 'page');
+      expect(active.map((item) => item.textContent?.trim())).toEqual(['Chats']);
+    }
   });
 
   it('shows the user initials and logs out from the account menu', async () => {
-    container = render(<Sidebar currentUser={{ username: 'test_user' }} />).container;
-    expect(container.textContent).toContain('TE');
+    const root = mountSidebar();
+    expect(root.textContent).toContain('TE');
 
     click(button('Account options'));
     mocks.apiRequest.mockResolvedValueOnce(undefined);
     click(button('Log out'));
     await settle();
+
     expect(mocks.apiRequest).toHaveBeenCalledWith('/api/auth/logout');
-    expect(mocks.navigate).toHaveBeenCalledWith('/login');
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('h1')?.textContent).toBe('Login');
   });
 
   it('treats an expired session during logout as logged out', async () => {
-    container = render(<Sidebar currentUser={null} />).container;
+    const root = mountSidebar('/friends', null);
     click(button('Account options'));
     mocks.apiRequest.mockRejectedValueOnce(new ApiError('unauthorized', 401));
     click(button('Log out'));
     await settle();
-    expect(mocks.navigate).toHaveBeenCalledWith('/login');
+
+    expect(mocks.clearActivePrivateKeys).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('h1')?.textContent).toBe('Login');
   });
 
   it('closes the menu when logout fails', async () => {
-    container = render(<Sidebar currentUser={{ username: 'test_user' }} />).container;
+    const root = mountSidebar();
     click(button('Account options'));
     mocks.apiRequest.mockRejectedValueOnce(new Error('Network unavailable'));
     click(button('Log out'));
     await settle();
-    expect(mocks.navigate).not.toHaveBeenCalled();
-    expect(container.textContent).not.toContain('Log out');
+
+    expect(mocks.clearActivePrivateKeys).not.toHaveBeenCalled();
+    expect(link('Friends').getAttribute('aria-current')).toBe('page');
+    expect(button('Account options').getAttribute('aria-expanded')).toBe('false');
+    expect(root.textContent).not.toContain('Log out');
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('Could not log out.');
   });
 });

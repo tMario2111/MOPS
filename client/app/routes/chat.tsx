@@ -1296,10 +1296,7 @@ export default function Chat() {
           )
         )
       );
-      if (
-        request !== history.version ||
-        selectedConversationIDRef.current !== conversation.id
-      ) {
+      if (request !== history.version || selectedConversationIDRef.current !== conversation.id) {
         return;
       }
       if (older.length < MESSAGE_PAGE_SIZE) setReachedStart(true);
@@ -1323,7 +1320,14 @@ export default function Chat() {
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (isSending || !text || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
+    if (
+      isSending ||
+      !text ||
+      !selectedConversation ||
+      !user ||
+      !accountKeys ||
+      !canSendToSelected
+    ) {
       return;
     }
     const sourceConversationID = selectedConversation.id;
@@ -1693,7 +1697,14 @@ export default function Chat() {
   async function handleImageSelected(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
-    if (isSending || !file || !selectedConversation || !user || !accountKeys || !canSendToSelected) {
+    if (
+      isSending ||
+      !file ||
+      !selectedConversation ||
+      !user ||
+      !accountKeys ||
+      !canSendToSelected
+    ) {
       return;
     }
     // console.log(file.type);
@@ -1828,11 +1839,9 @@ export default function Chat() {
   }
 
   return (
-    <main className="chat-screen flex h-dvh overflow-hidden bg-canvas text-fg">
-      <div className="hidden shrink-0 lg:block">
-        <Sidebar currentUser={user} />
-      </div>
-      <div className="flex min-w-0 flex-1 p-3 sm:p-5">
+    <main className="chat-screen flex h-dvh flex-col overflow-hidden bg-canvas text-fg lg:flex-row">
+      <Sidebar currentUser={user} responsive />
+      <div className="flex min-w-0 min-h-0 flex-1 p-3 sm:p-5">
         <section className="mx-auto flex min-h-0 w-full max-w-[1440px] overflow-hidden rounded-xl border border-line bg-card shadow-card">
           <aside
             className={`chat-list-panel w-full shrink-0 border-r border-line sm:w-[300px] lg:w-[344px] ${
@@ -2167,9 +2176,9 @@ export default function Chat() {
                                 <MessageBubble
                                   message={message}
                                   photo={
-                                    message.kind === 'image' && message.imageUrl
-                                      ? <ChatPhoto src={message.imageUrl} bubbleStyle="" />
-                                      : undefined
+                                    message.kind === 'image' && message.imageUrl ? (
+                                      <ChatPhoto src={message.imageUrl} bubbleStyle="" />
+                                    ) : undefined
                                   }
                                   original={original}
                                   outgoing={isOutgoing}
@@ -2192,7 +2201,10 @@ export default function Chat() {
                                       : undefined
                                   }
                                   onLoadEarlier={
-                                    reference && !original && !reachedStart && (firstSequence ?? 0) > 1
+                                    reference &&
+                                    !original &&
+                                    !reachedStart &&
+                                    (firstSequence ?? 0) > 1
                                       ? () => void loadEarlier(reference)
                                       : undefined
                                   }
@@ -2220,7 +2232,8 @@ export default function Chat() {
                   )}
                   <form onSubmit={(event) => void sendMessage(event)}>
                     {replyTo && !replyTo.unavailable && (
-                      <div className="mx-auto mb-2 flex max-w-3xl items-center gap-2"
+                      <div
+                        className="mx-auto mb-2 flex max-w-3xl items-center gap-2"
                         role="group"
                         aria-label="Reply preview"
                       >

@@ -47,7 +47,13 @@ const iconPaths = {
   chevron: 'm6 9 6 6 6-6',
 };
 
-function Icon({ name, className = 'size-5' }: { name: keyof typeof iconPaths; className?: string }) {
+function Icon({
+  name,
+  className = 'size-5',
+}: {
+  name: keyof typeof iconPaths;
+  className?: string;
+}) {
   return (
     <svg
       aria-hidden="true"
@@ -65,7 +71,10 @@ function Icon({ name, className = 'size-5' }: { name: keyof typeof iconPaths; cl
 }
 
 function initials(name: string) {
-  const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
+  const parts = name
+    .trim()
+    .split(/[\s._-]+/)
+    .filter(Boolean);
   const first = parts[0];
   const last = parts[parts.length - 1];
   if (parts.length > 1 && first && last) {
@@ -357,7 +366,9 @@ export default function Friends() {
               <div className="mb-5 flex items-center justify-between">
                 <div className="flex items-center gap-2 text-[26px] font-bold leading-none tracking-tight">
                   <ShieldIcon className="size-5 text-accent" />
-                  <span>still<span className="text-accent">.</span></span>
+                  <span>
+                    still<span className="text-accent">.</span>
+                  </span>
                 </div>
                 <span
                   className="grid size-8 place-items-center rounded-full bg-[#e0e9ef] text-[11px] font-semibold text-[#47667b]"
@@ -429,7 +440,11 @@ export default function Friends() {
                   />
                 </label>
               )}
-              <div role="group" aria-label="Friends lists" className="flex items-stretch gap-1 lg:gap-5">
+              <div
+                role="group"
+                aria-label="Friends lists"
+                className="flex items-stretch gap-1 lg:gap-5"
+              >
                 {tabs.map(({ id, label, count }) => (
                   <button
                     key={id}
@@ -502,7 +517,10 @@ export default function Friends() {
                                 <span className="truncate text-sm font-medium">
                                   {friend.display_name || friend.username}
                                 </span>
-                                <Icon name="chevron" className="size-3.5 shrink-0 text-muted group-open:rotate-180" />
+                                <Icon
+                                  name="chevron"
+                                  className="size-3.5 shrink-0 text-muted group-open:rotate-180"
+                                />
                               </span>
                               <span className="mt-0.5 block truncate text-xs text-muted">
                                 {friend.is_online === true ? 'Online now' : `@${friend.username}`}
@@ -685,7 +703,10 @@ export default function Friends() {
                   ) : (
                     <ul className="divide-y divide-line rounded-xl border border-line bg-card">
                       {blockedUsers.map((user) => (
-                        <li key={user.id} className="flex items-center justify-between gap-3 p-3 lg:p-4">
+                        <li
+                          key={user.id}
+                          className="flex items-center justify-between gap-3 p-3 lg:p-4"
+                        >
                           <div>
                             <p className="text-sm font-medium">@{user.username}</p>
                             <p className="text-xs text-muted">

@@ -165,40 +165,39 @@ function signatureData(message: SignableMessage, chatId: string): Uint8Array {
   );
 }
 
-export interface TextContent{
+export interface TextContent {
   text: string;
   replyToId?: string;
 }
 
-function replyId(value: unknown): string{
-  if(typeof value !== 'string' || 
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))
-    {
-      throw new MessageCryptoError('Invalid repply reference');
-    }
-    return value.toLowerCase();
+function replyId(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  ) {
+    throw new MessageCryptoError('Invalid repply reference');
+  }
+  return value.toLowerCase();
 }
 
-function encodeTextContent(text: string,replyToId?: string): Uint8Array{
+function encodeTextContent(text: string, replyToId?: string): Uint8Array {
   const encoder = new TextEncoder();
-  if(replyToId === undefined)
-    return encoder.encode(text);
+  if (replyToId === undefined) return encoder.encode(text);
   const bytes = encoder.encode(replyId(replyToId) + text);
-  const framed  = new Uint8Array(2+bytes.length);
-  framed.set([0xff,1]);
-  framed.set(bytes,2);
+  const framed = new Uint8Array(2 + bytes.length);
+  framed.set([0xff, 1]);
+  framed.set(bytes, 2);
   return framed;
 }
 
-function decodeTextContent(bytes: Uint8Array): TextContent{
-  if(bytes[0] !== 0xff)
-    return { text: new TextDecoder().decode(bytes)};
-  if(bytes[1] !== 1 || bytes.length <= 38){
+function decodeTextContent(bytes: Uint8Array): TextContent {
+  if (bytes[0] !== 0xff) return { text: new TextDecoder().decode(bytes) };
+  if (bytes[1] !== 1 || bytes.length <= 38) {
     throw new MessageCryptoError('Invalid text reply');
   }
-  const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
-  return{
-    replyToId: replyId(decoder.decode(bytes.subarray(2,38))),
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  return {
+    replyToId: replyId(decoder.decode(bytes.subarray(2, 38))),
     text: decoder.decode(bytes.subarray(38)),
   };
 }
@@ -443,7 +442,7 @@ export async function createSignedImageMessage(params: {
         blob_url: blobUrl,
         mime_type: mimeType,
         file_nonce: fileNonce,
-        ...(params.replyToId === undefined ? {} : { reply_to: replyId(params.replyToId)}),
+        ...(params.replyToId === undefined ? {} : { reply_to: replyId(params.replyToId) }),
       })
     );
     const encryptedMetadata = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(

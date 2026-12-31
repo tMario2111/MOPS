@@ -23,7 +23,9 @@ export function groupImagePath(groupId: string, messageId: string) {
 }
 
 export function checkGroupImageMetadata(
-  groupId: string, messageId: string, metadata: DecryptedImageMetadata
+  groupId: string,
+  messageId: string,
+  metadata: DecryptedImageMetadata
 ) {
   if (
     metadata.blobUrl !== groupImagePath(groupId, messageId) ||
@@ -56,10 +58,21 @@ export async function encryptGroupPhoto(
 ) {
   validateGroupPhoto(file);
   const { encryptedBytes, fileNonce } = await encryptImageBytes(
-    file, chatId, epoch, messageId, senderId, chatKey
+    file,
+    chatId,
+    epoch,
+    messageId,
+    senderId,
+    chatKey
   );
   const envelope = await createSignedImageMessage({
-    messageId, chatId, epoch, senderId, fileNonce, chatKey, signingPrivateKey,
+    messageId,
+    chatId,
+    epoch,
+    senderId,
+    fileNonce,
+    chatKey,
+    signingPrivateKey,
     mimeType: file.type,
     blobUrl: groupImagePath(chatId, messageId),
     ...(replyToId && { replyToId }),
@@ -72,14 +85,20 @@ export async function encryptGroupPhoto(
 export type PhotoResult = { url: string } | { error: string };
 
 async function downloadGroupPhoto(
-  groupId: string, photo: GroupPhoto, key: Uint8Array, signal: AbortSignal
+  groupId: string,
+  photo: GroupPhoto,
+  key: Uint8Array,
+  signal: AbortSignal
 ): Promise<PhotoResult> {
   const { message, metadata } = photo;
   checkGroupImageMetadata(groupId, message.id, metadata);
   // Construct the only allowed endpoint, even for metadata signed by a member.
   const path = groupImagePath(groupId, message.id);
   const response = await fetch(`${getApiBaseUrl()}${path}`, {
-    credentials: 'include', cache: 'no-store', redirect: 'error', signal,
+    credentials: 'include',
+    cache: 'no-store',
+    redirect: 'error',
+    signal,
   });
   if (response.status === 401) throw new ApiError('Session expired.', 401);
   if (response.status === 404) return { error: 'This image is unavailable on the server.' };
@@ -103,8 +122,11 @@ export class GroupPhotoQueue {
   private running = 0;
 
   add(
-    groupId: string, photo: GroupPhoto, key: Uint8Array,
-    finish: (result: PhotoResult) => void, unauthorized: () => void
+    groupId: string,
+    photo: GroupPhoto,
+    key: Uint8Array,
+    finish: (result: PhotoResult) => void,
+    unauthorized: () => void
   ) {
     const { signal } = this.controller;
     const id = photo.message.signature;

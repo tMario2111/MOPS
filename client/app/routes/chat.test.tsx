@@ -629,30 +629,38 @@ describe('Chat', () => {
             : { text: item.ciphertext }
         )
       );
-      vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+      vi.stubGlobal(
+        'matchMedia',
+        vi.fn(() => ({ matches: true }))
+      );
       stubProperty(HTMLElement.prototype, 'animate', vi.fn());
     });
 
-    it.each(['button', 'Escape'] as const)('cancels via %s without losing typed text', async (how) => {
-      const root = mountChat();
-      await settle();
-      const input = messageInput(root);
-      setMessageValue(input, 'An unfinished draft');
-      selectReply(root);
-      expect(document.activeElement).toBe(input);
-      expect(root.querySelector(preview)?.textContent).toContain('Replying to ' + friend.username);
-      expect(root.querySelector(preview)?.textContent).toContain(original.ciphertext);
-      if (how === 'button') {
-        click(button('Cancel reply'));
-      } else {
-        act(() => {
-          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        });
+    it.each(['button', 'Escape'] as const)(
+      'cancels via %s without losing typed text',
+      async (how) => {
+        const root = mountChat();
+        await settle();
+        const input = messageInput(root);
+        setMessageValue(input, 'An unfinished draft');
+        selectReply(root);
+        expect(document.activeElement).toBe(input);
+        expect(root.querySelector(preview)?.textContent).toContain(
+          'Replying to ' + friend.username
+        );
+        expect(root.querySelector(preview)?.textContent).toContain(original.ciphertext);
+        if (how === 'button') {
+          click(button('Cancel reply'));
+        } else {
+          act(() => {
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          });
+        }
+        expect(root.querySelector(preview)).toBeNull();
+        expect(input.value).toBe('An unfinished draft');
+        expect(mocks.encryptTextMessage).not.toHaveBeenCalled();
       }
-      expect(root.querySelector(preview)).toBeNull();
-      expect(input.value).toBe('An unfinished draft');
-      expect(mocks.encryptTextMessage).not.toHaveBeenCalled();
-    });
+    );
 
     it('sends the reference to encryption only and renders the verified saved reply', async () => {
       const envelope = {
@@ -752,7 +760,10 @@ describe('Chat', () => {
     });
 
     it('rejects a reply pointing to a later message in the same conversation', async () => {
-      mocks.messages = [{ ...reply, server_seq: 1 }, { ...original, server_seq: 2 }];
+      mocks.messages = [
+        { ...reply, server_seq: 1 },
+        { ...original, server_seq: 2 },
+      ];
       const root = mountChat();
       await settle();
       expect(shownMessages(root)).toEqual(['I will!', original.ciphertext]);
@@ -1111,7 +1122,11 @@ describe('Chat', () => {
 
       function pointer(target: Element, type: string, x: number, y: number, id = 1) {
         const event = new MouseEvent(type, {
-          bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0,
+          bubbles: true,
+          cancelable: true,
+          clientX: x,
+          clientY: y,
+          button: 0,
         });
         Object.defineProperty(event, 'pointerId', { value: id });
         act(() => {
@@ -1172,7 +1187,11 @@ describe('Chat', () => {
         pointer(stage, 'pointerup', 200, 200, 1);
         expect(image.style.transform).toContain('scale(2)');
         const wheel = new WheelEvent('wheel', {
-          bubbles: true, cancelable: true, clientX: 250, clientY: 200, deltaY: 300,
+          bubbles: true,
+          cancelable: true,
+          clientX: 250,
+          clientY: 200,
+          deltaY: 300,
         });
         act(() => {
           stage.dispatchEvent(wheel);
@@ -1847,7 +1866,8 @@ describe('Chat', () => {
         mocks.conversations = [groupItem()];
         groupDetails[room] = groupDetail(room, 'Book club');
         mocks.encryptImageBytes.mockReset().mockResolvedValue({
-          encryptedBytes: encrypted, fileNonce: 'iv',
+          encryptedBytes: encrypted,
+          fileNonce: 'iv',
         });
         mocks.createSignedImageMessage.mockReset().mockResolvedValue(photo);
         mocks.decryptImageMetadata.mockReset().mockResolvedValue(metadata);
@@ -1855,7 +1875,11 @@ describe('Chat', () => {
         download.mockReset().mockImplementation(() => Promise.resolve(new Response(encrypted)));
         revoke.mockClear();
         vi.stubGlobal('fetch', download);
-        stubProperty(URL, 'createObjectURL', vi.fn(() => 'blob:group-photo'));
+        stubProperty(
+          URL,
+          'createObjectURL',
+          vi.fn(() => 'blob:group-photo')
+        );
         stubProperty(URL, 'revokeObjectURL', revoke);
       });
 
@@ -1876,32 +1900,43 @@ describe('Chat', () => {
         await settle();
       }
 
-      it.each(['history', 'realtime'] as const)('loads verified group photos from %s', async (source) => {
-        if (source === 'history') {
-          mocks.conversations = [groupItem(room, 'Book club', photo)];
-          groupMessages = [photo];
+      it.each(['history', 'realtime'] as const)(
+        'loads verified group photos from %s',
+        async (source) => {
+          if (source === 'history') {
+            mocks.conversations = [groupItem(room, 'Book club', photo)];
+            groupMessages = [photo];
+          }
+          const root = await openPhotos();
+          if (source === 'realtime') await deliver(room, photo);
+          await deliver(room, photo);
+          await settle();
+          expect(mocks.decryptImageMetadata).toHaveBeenCalledWith(
+            photo,
+            room,
+            expect.any(Uint8Array),
+            friend.signing_public_key
+          );
+          expect(download).toHaveBeenCalledTimes(1);
+          expect(download).toHaveBeenCalledWith(
+            API_ORIGIN + metadata.blobUrl,
+            expect.objectContaining({
+              credentials: 'include',
+              cache: 'no-store',
+              redirect: 'error',
+            })
+          );
+          expect(root.querySelector(selector)?.getAttribute('src')).toBe('blob:group-photo');
+          expect(root.querySelector('aside')?.textContent).toContain('Sent a photo');
+          selectReply(root);
+          expect(root.querySelector('[aria-label="Reply preview"] img')?.getAttribute('src')).toBe(
+            'blob:group-photo'
+          );
+          cleanup(root);
+          container = undefined;
+          expect(revoke).toHaveBeenCalledWith('blob:group-photo');
         }
-        const root = await openPhotos();
-        if (source === 'realtime') await deliver(room, photo);
-        await deliver(room, photo);
-        await settle();
-        expect(mocks.decryptImageMetadata).toHaveBeenCalledWith(
-          photo, room, expect.any(Uint8Array), friend.signing_public_key
-        );
-        expect(download).toHaveBeenCalledTimes(1);
-        expect(download).toHaveBeenCalledWith(
-          API_ORIGIN + metadata.blobUrl,
-          expect.objectContaining({ credentials: 'include', cache: 'no-store', redirect: 'error' })
-        );
-        expect(root.querySelector(selector)?.getAttribute('src')).toBe('blob:group-photo');
-        expect(root.querySelector('aside')?.textContent).toContain('Sent a photo');
-        selectReply(root);
-        expect(root.querySelector('[aria-label="Reply preview"] img')?.getAttribute('src'))
-          .toBe('blob:group-photo');
-        cleanup(root);
-        container = undefined;
-        expect(revoke).toHaveBeenCalledWith('blob:group-photo');
-      });
+      );
 
       it('sends an encrypted photo reply and preserves the text draft', async () => {
         const file = new File(['secret photo'], 'private.png', { type: 'image/png' });
@@ -1919,16 +1954,26 @@ describe('Chat', () => {
         setMessageValue(messageInput(root), 'Send separately');
         await choose(root, file);
         expect(mocks.encryptImageBytes).toHaveBeenCalledWith(
-          file, room, 1, id, self.id, expect.any(Uint8Array)
+          file,
+          room,
+          1,
+          id,
+          self.id,
+          expect.any(Uint8Array)
         );
         expect(mocks.createSignedImageMessage).toHaveBeenCalledWith(
           expect.objectContaining({ replyToId: target, blobUrl: metadata.blobUrl })
         );
         expect(mocks.apiRequest).toHaveBeenCalledWith(path + '?image=1', {
           body: {
-            id, epoch: 1, ciphertext: photo.ciphertext, type: 'image',
-            nonce: photo.nonce, signature: photo.signature,
-            client_timestamp: photo.client_timestamp, encrypted_image: '/'.repeat(32),
+            id,
+            epoch: 1,
+            ciphertext: photo.ciphertext,
+            type: 'image',
+            nonce: photo.nonce,
+            signature: photo.signature,
+            client_timestamp: photo.client_timestamp,
+            encrypted_image: '/'.repeat(32),
           },
         });
         expect(messageInput(root).value).toBe('Send separately');
@@ -1980,20 +2025,25 @@ describe('Chat', () => {
       };
       const original = message(originalId, third.id, 'first-ciphertext', undefined, 1);
       const response = message(replyId, friend.id, 'reply-ciphertext', undefined, 2);
-      const quoteSelector = 'ol[aria-label="Group messages"] button[title="Go to original message"]';
+      const quoteSelector =
+        'ol[aria-label="Group messages"] button[title="Go to original message"]';
 
       beforeEach(() => {
         mocks.conversations = [groupItem()];
         groupDetails[room] = groupDetail(room, 'Book club', [self, member, third]);
         groupMessages = [original];
         mocks.decryptTextContent.mockImplementation((item: { ciphertext: string }) => {
-          if (item.ciphertext === 'first-ciphertext') return Promise.resolve({ text: 'Which day?' });
+          if (item.ciphertext === 'first-ciphertext')
+            return Promise.resolve({ text: 'Which day?' });
           if (item.ciphertext === 'reply-ciphertext') {
             return Promise.resolve({ text: 'Friday', replyToId: originalId });
           }
           return Promise.resolve({ text: item.ciphertext });
         });
-        vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+        vi.stubGlobal(
+          'matchMedia',
+          vi.fn(() => ({ matches: true }))
+        );
         stubProperty(HTMLElement.prototype, 'animate', vi.fn());
       });
 
@@ -2007,8 +2057,13 @@ describe('Chat', () => {
 
       it('encrypts the group reference without putting the quote or target in the POST', async () => {
         const envelope = {
-          id: replyId, type: 'text', epoch: 1, ciphertext: 'reply-ciphertext',
-          signature: 'signature', nonce: 'nonce', client_timestamp: response.client_timestamp,
+          id: replyId,
+          type: 'text',
+          epoch: 1,
+          ciphertext: 'reply-ciphertext',
+          signature: 'signature',
+          nonce: 'nonce',
+          client_timestamp: response.client_timestamp,
         };
         vi.spyOn(crypto, 'randomUUID').mockReturnValue(replyId);
         mocks.encryptTextMessage.mockResolvedValue(envelope);
@@ -2027,8 +2082,14 @@ describe('Chat', () => {
         await submit(input.form!);
         await settle();
         expect(mocks.encryptTextMessage).toHaveBeenCalledWith(
-          'Friday', room, 1, replyId, self.id,
-          expect.any(Uint8Array), expect.any(Uint8Array), originalId
+          'Friday',
+          room,
+          1,
+          replyId,
+          self.id,
+          expect.any(Uint8Array),
+          expect.any(Uint8Array),
+          originalId
         );
         expect(mocks.apiRequest).toHaveBeenCalledWith(path, { body: envelope });
         expect(root.querySelector(quoteSelector)?.textContent).toContain('Which day?');
@@ -2077,7 +2138,9 @@ describe('Chat', () => {
         await submit(input.form!);
         await settle();
         expect(input.value).toBe('Friday');
-        expect(root.querySelector('[aria-label="Reply preview"]')?.textContent).toContain('Which day?');
+        expect(root.querySelector('[aria-label="Reply preview"]')?.textContent).toContain(
+          'Which day?'
+        );
       });
 
       it('verifies a former member’s original with their signing key', async () => {
@@ -2087,7 +2150,9 @@ describe('Chat', () => {
         expect(root.querySelector(quoteSelector)?.textContent).toContain(third.username);
         expect(mocks.decryptTextContent).toHaveBeenCalledWith(
           expect.objectContaining({ id: originalId }),
-          room, expect.any(Uint8Array), third.signing_public_key
+          room,
+          expect.any(Uint8Array),
+          third.signing_public_key
         );
       });
 
@@ -2146,11 +2211,15 @@ describe('Chat', () => {
         expect(root.querySelector(quoteSelector)?.textContent).toContain(third.username);
         expect(mocks.decryptTextContent).toHaveBeenCalledWith(
           expect.objectContaining({ id: originalId, epoch: 1 }),
-          room, expect.any(Uint8Array), third.signing_public_key
+          room,
+          expect.any(Uint8Array),
+          third.signing_public_key
         );
         expect(mocks.decryptTextContent).toHaveBeenCalledWith(
           expect.objectContaining({ id: replyId, epoch: 2 }),
-          room, expect.any(Uint8Array), friend.signing_public_key
+          room,
+          expect.any(Uint8Array),
+          friend.signing_public_key
         );
       });
 
@@ -2175,11 +2244,13 @@ describe('Chat', () => {
         expect(root.textContent).toContain('Original message unavailable');
         expect(mocks.decryptTextContent).not.toHaveBeenCalledWith(
           expect.objectContaining({ id: originalId }),
-          room, expect.anything(), expect.anything()
+          room,
+          expect.anything(),
+          expect.anything()
         );
-        expect(mocks.apiRequest.mock.calls.some(
-          ([url]) => url === '/api/groups/group-1/key?epoch=1'
-        )).toBe(false);
+        expect(
+          mocks.apiRequest.mock.calls.some(([url]) => url === '/api/groups/group-1/key?epoch=1')
+        ).toBe(false);
       });
 
       it('paginates by sequence and resolves the original from group history', async () => {

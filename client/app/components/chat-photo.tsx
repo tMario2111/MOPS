@@ -17,7 +17,11 @@ export function ChatPhoto({ src, bubbleStyle }: ChatPhotoProps) {
         className={`block max-w-full cursor-zoom-in overflow-hidden rounded-2xl p-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${bubbleStyle}`}
         onClick={() => setOpen(true)}
       >
-        <img src={src} alt="ChatPhoto" className="max-h-80 w-auto max-w-full rounded-xl object-contain" />
+        <img
+          src={src}
+          alt="ChatPhoto"
+          className="max-h-80 w-auto max-w-full rounded-xl object-contain"
+        />
       </button>
       {open && <PhotoViewer src={src} onClose={close} />}
     </>
